@@ -1,5 +1,8 @@
 import { RpcType } from '../enums';
+import { runWithInvocation } from '../aspect';
 import { CONTROLLER_PARAMS_KEY, CONTROLLER_RPCS_KEY, GUARDS_METADATA_KEY } from '../constants';
+import { RpcError } from '../errors/rpc-error';
+import { RpcErrorCode } from '../rpc/rpc-codes';
 import type { ExecutionContext, ILogger, IPlatformDriver } from '../interfaces';
 import { PlayerRegistry } from '../player/player-registry';
 import { RpcMetadata, Type } from '../types';
@@ -71,12 +74,8 @@ export class RpcBinder {
     ): (...args: unknown[]) => Promise<unknown> {
         return async (...args: unknown[]) => {
             const capturedSource = this.platformDriver.getInvocationSource?.();
-            const wrappedPlayer =
-                capturedSource !== undefined ? this.playerRegistry?.get(capturedSource) : undefined;
-            const player =
-                rpc.type === RpcType.ON_CLIENT
-                    ? (wrappedPlayer ?? capturedSource ?? args[0])
-                    : undefined;
+            const wrappedPlayer = capturedSource !== undefined ? this.playerRegistry?.get(capturedSource) : undefined;
+            const player = rpc.type === RpcType.ON_CLIENT ? (wrappedPlayer ?? capturedSource ?? args[0]) : undefined;
 
             const context: ExecutionContext = {
                 name: rpc.name,
@@ -92,12 +91,16 @@ export class RpcBinder {
             const allowed = await this.flowHandler.canActivate(context);
             if (!allowed) {
                 this.logger.warn(`[Aurora] Access denied for RPC "${rpc.name}"`);
-                return;
+                throw new RpcError(`Access denied for RPC "${rpc.name}"`, RpcErrorCode.FORBIDDEN);
             }
 
             const rpcArgs = rpc.type === RpcType.ON_CLIENT ? [player, ...args] : args;
             const methodArgs = this.flowHandler.createArgs({ ...context, args: rpcArgs, payload: rpcArgs }, rpc);
-            return await (instance[rpc.methodName] as (...a: any[]) => any)(...methodArgs);
+
+            return await runWithInvocation(
+                { target: instance, methodName: rpc.methodName, context, guardsChecked: true },
+                () => (instance[rpc.methodName] as (...a: any[]) => any)(...methodArgs),
+            );
         };
     }
 }

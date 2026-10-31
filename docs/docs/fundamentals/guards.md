@@ -131,12 +131,21 @@ export const ROLES_KEY = 'aurora:roles';
 export const Roles = (...roles: string[]) => SetMetadata(ROLES_KEY, roles);
 ```
 
+:::warning Read metadata from the prototype, not the function
+
+`SetMetadata` stores method metadata against `(prototype, methodName)`, so
+`Reflect.getMetadata(KEY, context.getHandler())` finds **nothing** and returns
+`[]`. A roles guard written that way sees no required roles and lets every
+caller through: it fails open. Always read it as shown above.
+
+:::
+
 ```ts title="src/auth/roles.guard.ts"
 @Injectable()
 export class RolesGuard implements Guard {
     public canActivate(context: ExecutionContext): boolean {
         const required: string[] =
-            Reflect.getMetadata(ROLES_KEY, context.getHandler()) ?? [];
+            Reflect.getMetadata(ROLES_KEY, context.getClass().prototype, context.getHandler().name) ?? [];
         if (required.length === 0) return true;
         const player = context.getPlayer() as { roles: string[] } | undefined;
         return required.every((r) => player?.roles.includes(r) ?? false);

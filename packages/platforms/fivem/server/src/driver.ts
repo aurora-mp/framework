@@ -5,7 +5,9 @@ import {
     RpcErrorCode,
     RpcFacade,
     type RpcFacadeOptions,
+    type RpcWireError,
     Unsubscribe,
+    toRpcError,
 } from '@aurora-mp/core';
 import {
     RPC_INVOKE_EVENT_PREFIX,
@@ -45,9 +47,7 @@ export class FiveMServerDriver implements IPlatformDriver<number> {
         const facadeOptions: RpcFacadeOptions = {
             onError: (error, context) => this.onErrorHook?.(error, context),
             ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-            ...(options.genericErrorMessage !== undefined
-                ? { genericErrorMessage: options.genericErrorMessage }
-                : {}),
+            ...(options.genericErrorMessage !== undefined ? { genericErrorMessage: options.genericErrorMessage } : {}),
         };
         this.facade = new RpcFacade(facadeOptions);
     }
@@ -67,8 +67,7 @@ export class FiveMServerDriver implements IPlatformDriver<number> {
             this.pendingRequests.delete(`${player}:${reqId}`);
 
             if (error != null) {
-                const message = typeof error === 'string' ? error : 'Client RPC handler failed';
-                pending.reject(new RpcError(message, RpcErrorCode.CLIENT_ERROR));
+                pending.reject(toRpcError(error, 'Client RPC handler failed'));
             } else {
                 pending.resolve(result);
             }
@@ -151,8 +150,7 @@ export class FiveMServerDriver implements IPlatformDriver<number> {
         if (player === undefined) return;
         try {
             SetPlayerRoutingBucket(String(player), dimension);
-        } catch {
-        }
+        } catch {}
     }
 
     public getPlayerVehicle(source: number): unknown {
@@ -181,8 +179,7 @@ export class FiveMServerDriver implements IPlatformDriver<number> {
         if (player === undefined) return;
         try {
             SetPlayerModel(String(player), model);
-        } catch {
-        }
+        } catch {}
     }
 
     public getPlayerHealth(source: number): number | undefined {
@@ -210,18 +207,20 @@ export class FiveMServerDriver implements IPlatformDriver<number> {
         if (ped === undefined || ped === 0) return;
         try {
             SetPedArmour(ped, value);
-        } catch {
-        }
+        } catch {}
     }
 
     public setPlayerVariable(source: number, key: string, value: unknown): void {
         const player = normalizePlayer(source);
         if (player === undefined) return;
         try {
-            const bag = (globalThis as { Player?: (id: string) => { state: { set: (k: string, v: unknown, r: boolean) => void } } }).Player;
+            const bag = (
+                globalThis as {
+                    Player?: (id: string) => { state: { set: (k: string, v: unknown, r: boolean) => void } };
+                }
+            ).Player;
             bag?.(String(player)).state.set(key, value, true);
-        } catch {
-        }
+        } catch {}
     }
 
     public getPlayerVariable(source: number, key: string): unknown {
@@ -313,12 +312,7 @@ export class FiveMServerDriver implements IPlatformDriver<number> {
 
                     signal.addEventListener('abort', onAbort, { once: true });
 
-                    const sent = this.safeEmitNet(
-                        `${RPC_INVOKE_EVENT_PREFIX}${rpcName}`,
-                        player,
-                        reqId,
-                        ...args,
-                    );
+                    const sent = this.safeEmitNet(`${RPC_INVOKE_EVENT_PREFIX}${rpcName}`, player, reqId, ...args);
                     if (!sent) {
                         this.pendingRequests.delete(key);
                         signal.removeEventListener('abort', onAbort);
@@ -328,22 +322,16 @@ export class FiveMServerDriver implements IPlatformDriver<number> {
         });
     }
 
-    public onRpcServer(
-        rpcName: string,
-        handler: (...args: unknown[]) => Promise<unknown> | unknown,
-    ): Unsubscribe {
+    public onRpcServer(rpcName: string, handler: (...args: unknown[]) => Promise<unknown> | unknown): Unsubscribe {
         const wrapped = this.facade.wrapHandler(rpcName, handler);
-        return this.addNetListener(
-            `${RPC_REQUEST_EVENT_PREFIX}${rpcName}`,
-            (reqId: unknown, ...args: unknown[]) => {
-                const player = normalizePlayer(source);
-                if (player === undefined || typeof reqId !== 'string') return;
-                void this.sourceStore.run(player, async () => {
-                    const { result, error } = await wrapped(...args);
-                    this.safeEmitNet(RPC_RESPONSE_EVENT, player, reqId, result ?? null, error ?? null);
-                });
-            },
-        );
+        return this.addNetListener(`${RPC_REQUEST_EVENT_PREFIX}${rpcName}`, (reqId: unknown, ...args: unknown[]) => {
+            const player = normalizePlayer(source);
+            if (player === undefined || typeof reqId !== 'string') return;
+            void this.sourceStore.run(player, async () => {
+                const { result, error } = await wrapped(...args);
+                this.safeEmitNet(RPC_RESPONSE_EVENT, player, reqId, result ?? null, error ?? null);
+            });
+        });
     }
 
     private safeEmitNet(eventName: string, player: number, ...args: unknown[]): boolean {
@@ -384,8 +372,7 @@ export class FiveMServerDriver implements IPlatformDriver<number> {
 
             try {
                 removeEventListener(eventName, guarded);
-            } catch {
-            }
+            } catch {}
         };
 
         this.disposers.add(unsubscribe);

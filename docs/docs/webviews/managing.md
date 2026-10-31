@@ -7,6 +7,20 @@ WebViews are created, kept in a registry, and destroyed on the **client** side. 
 
 The API lives on `WebviewService` from `@aurora-mp/client`, injected via the `WEBVIEW_SERVICE` token on the **client-side**
 
+:::danger Not implemented on FiveM
+
+The multi-WebView API on this page is **declared but not yet wired up on FiveM**.
+No module registers the `WEBVIEW_SERVICE` token, so injecting it throws
+`No provider found for token "Symbol(aurora:webview:service)"` at bootstrap, and
+the `webViewId` captured by `@OnWebView` / `@OnWebViewRpc` is not read by any
+binder. On FiveM today, use the single-NUI path (`@OnNui` / `@OnNuiRpc`) instead.
+
+Tracking: the client `WebviewService` needs a FiveM implementation behind it, the
+token needs a provider in `ClientModule`, and the binders need to route on
+`webViewId` before this page describes working code.
+
+:::
+
 ## Creating a WebView
 
 ```ts

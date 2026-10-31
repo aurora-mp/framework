@@ -1,3 +1,4 @@
+import { KeybindRegistration } from '../types/keybind.types';
 import { Unsubscribe } from '../types/unsubscribe.type';
 import { IWebView } from './webview.interface';
 
@@ -216,6 +217,15 @@ export interface IPlatformDriver<TPlayer = unknown> {
      * @returns An {@link Unsubscribe} handle where the platform allows removal.
      */
     onNuiCallback?(name: string, handler: (payload: unknown) => Promise<unknown> | unknown): void | Unsubscribe;
+
+    /**
+     * Registers a key binding the player can rebind from the platform's own
+     * settings UI (client-side only). Implementations MAY return an
+     * {@link Unsubscribe} handle; consumers must tolerate `void`.
+     *
+     * @param keybind - The binding to register, including its press handler.
+     */
+    registerKeybind?(keybind: KeybindRegistration): void | Unsubscribe;
 
     /**
      * Reads the display name of the player identified by `source`. Backs the

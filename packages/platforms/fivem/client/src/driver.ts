@@ -1,4 +1,16 @@
-import { IPlatformDriver, IWebView, RpcError, Unsubscribe, WebViewEvents } from '@aurora-mp/core';
+import {
+    IPlatformDriver,
+    IWebView,
+    type KeybindRegistration,
+    RpcError,
+    RpcErrorCode,
+    RpcFacade,
+    type RpcWireError,
+    Unsubscribe,
+    WebViewEvents,
+    toRpcError,
+} from '@aurora-mp/core';
+import { DEFAULT_KEYBIND_MAPPER, KEYBIND_PRESS_PREFIX, KEYBIND_RELEASE_PREFIX } from './constants/keybind';
 import {
     RPC_INVOKE_EVENT_PREFIX,
     RPC_INVOKE_RESPONSE_EVENT,
@@ -38,12 +50,12 @@ class FiveMNUIWebView implements IWebView {
     ) {
         RegisterNuiCallback(
             `aurora:invoke:${id}:response`,
-            (data: { reqId: string; result?: unknown; error?: string }, cb: (r: object) => void) => {
+            (data: { reqId: string; result?: unknown; error?: unknown }, cb: (r: object) => void) => {
                 const resolver = this.pending.get(data.reqId);
                 if (resolver) {
                     this.pending.delete(data.reqId);
                     if (data.error) {
-                        resolver.reject(new RpcError(data.error, 'RPC_WEBVIEW_ERROR'));
+                        resolver.reject(toRpcError(data.error, 'WebView RPC handler failed'));
                     } else {
                         resolver.resolve(data.result);
                     }
@@ -110,6 +122,7 @@ export class FiveMClientDriver implements IPlatformDriver {
     private readonly pendingRpcs = new Map<string, PendingRpc>();
     private readonly webviews = new Map<string | number, FiveMNUIWebView>();
     private readonly disposers = new Set<Unsubscribe>();
+    private readonly facade: RpcFacade;
 
     private readonly rpcTimeoutMs: number;
     private readonly webviewRpcTimeoutMs: number;
@@ -125,6 +138,10 @@ export class FiveMClientDriver implements IPlatformDriver {
         this.webviewRpcTimeoutMs = options.webviewRpcTimeoutMs ?? DEFAULT_WEBVIEW_RPC_TIMEOUT_MS;
         this.genericErrorMessage = options.genericErrorMessage ?? DEFAULT_GENERIC_ERROR;
         this.onError = options.onError;
+        this.facade = new RpcFacade({
+            genericErrorMessage: this.genericErrorMessage,
+            onError: (error, context) => this.onError?.(error, context),
+        });
     }
 
     public init(): this {
@@ -140,8 +157,7 @@ export class FiveMClientDriver implements IPlatformDriver {
             this.pendingRpcs.delete(reqId);
 
             if (error != null) {
-                const message = typeof error === 'string' ? error : 'Server RPC handler failed';
-                pending.reject(new RpcError(message, 'RPC_SERVER_ERROR'));
+                pending.reject(toRpcError(error, 'Server RPC handler failed'));
             } else {
                 pending.resolve(result);
             }
@@ -231,16 +247,14 @@ export class FiveMClientDriver implements IPlatformDriver {
         });
     }
 
-    public onRpcClient(
-        rpcName: string,
-        handler: (...args: unknown[]) => Promise<unknown> | unknown,
-    ): Unsubscribe {
+    public onRpcClient(rpcName: string, handler: (...args: unknown[]) => Promise<unknown> | unknown): Unsubscribe {
+        const wrapped = this.facade.wrapHandler(rpcName, handler);
         return this.addNetListener(`${RPC_INVOKE_EVENT_PREFIX}${rpcName}`, (reqId: unknown, ...args: unknown[]) => {
             if (typeof reqId !== 'string') return;
-            void this.runRpcHandler(rpcName, reqId, handler, args);
+            void this.runRpcHandler(reqId, wrapped, args);
         });
     }
-    
+
     public createNuiDriver(id: string | number, focused: boolean, hasCursor: boolean): IWebView {
         const existing = this.webviews.get(id);
         if (existing) existing.destroy();
@@ -278,40 +292,38 @@ export class FiveMClientDriver implements IPlatformDriver {
         });
     }
 
-    public onNuiCallback(
-        name: string,
-        handler: (payload: unknown) => Promise<unknown> | unknown,
-    ): void {
+    public onNuiCallback(name: string, handler: (payload: unknown) => Promise<unknown> | unknown): void {
+        const wrapped = this.facade.wrapHandler(name, handler);
         RegisterNuiCallback(name, async (data: unknown, cb: (response: unknown) => void) => {
-            try {
-                const result = await handler(data);
-                cb(result ?? {});
-            } catch (error) {
-                this.onError?.(error, { rpcName: name });
-                const message = error instanceof RpcError ? error.message : this.genericErrorMessage;
-                cb({ error: message });
-            }
+            const { result, error } = await wrapped(data);
+            cb(error ? { error } : (result ?? {}));
         });
     }
 
     /**
-    * `async` keeps a sync throw from turning into a hung RPC.
+     * Registers the binding as a FiveM command pair and exposes it in the
+     * game's key bindings settings, where the player can rebind it.
      */
+    public registerKeybind(keybind: KeybindRegistration): void {
+        const pressCommand = `${KEYBIND_PRESS_PREFIX}${keybind.command}`;
+        const onReleased = keybind.onReleased;
+
+        RegisterCommand(pressCommand, () => keybind.onPressed(), false);
+
+        if (onReleased) {
+            RegisterCommand(`${KEYBIND_RELEASE_PREFIX}${keybind.command}`, () => onReleased(), false);
+        }
+
+        RegisterKeyMapping(pressCommand, keybind.description, keybind.mapper ?? DEFAULT_KEYBIND_MAPPER, keybind.key);
+    }
+
     private async runRpcHandler(
-        rpcName: string,
         reqId: string,
-        handler: (...args: unknown[]) => Promise<unknown> | unknown,
+        wrapped: (...args: unknown[]) => Promise<{ result?: unknown; error?: RpcWireError }>,
         args: unknown[],
     ): Promise<void> {
-        try {
-            const result = await handler(...args);
-            this.safeEmitNet(RPC_INVOKE_RESPONSE_EVENT, reqId, result, null);
-        } catch (error: unknown) {
-            this.onError?.(error, { rpcName });
-
-            const message = error instanceof RpcError ? error.message : this.genericErrorMessage;
-            this.safeEmitNet(RPC_INVOKE_RESPONSE_EVENT, reqId, null, message);
-        }
+        const { result, error } = await wrapped(...args);
+        this.safeEmitNet(RPC_INVOKE_RESPONSE_EVENT, reqId, result ?? null, error ?? null);
     }
 
     private safeEmitNet(eventName: string, ...args: unknown[]): boolean {
@@ -352,8 +364,7 @@ export class FiveMClientDriver implements IPlatformDriver {
 
             try {
                 removeEventListener(eventName, guarded);
-            } catch {
-            }
+            } catch {}
         };
 
         this.disposers.add(unsubscribe);

@@ -16,6 +16,7 @@ import {
     LOGGER_SERVICE,
     INJECT_PROPERTY_KEY,
     CONFIG_SERVICE,
+    ASPECT_METADATA_KEY,
 } from '../constants';
 import { ModuleWrapper, Container } from '../di';
 import {
@@ -28,8 +29,10 @@ import {
 import { ModuleMetadata, Provider, Token, Type } from '../types';
 import { Scope } from '../enums';
 import { formatError, getProviderScope, getTokenName, normalizeProvider, tokenToString } from '../utils';
+import { AspectWeaver } from './aspect-weaver';
 import { ControllerFlowHandler } from './controller-flow.handler';
 import { EventBinder } from './event-binder';
+import { KeybindBinder } from './keybind-binder';
 import { RpcBinder } from './rpc-binder';
 
 /**
@@ -49,8 +52,10 @@ export class ApplicationFactory {
     private readonly instanceContainer = new Container();
     private readonly pendingResolutions = new Map<Token, Promise<unknown>>();
     private readonly flowHandler: ControllerFlowHandler;
+    private readonly weaver: AspectWeaver;
     private readonly eventBinder: EventBinder;
     private readonly rpcBinder: RpcBinder;
+    private readonly keybindBinder: KeybindBinder;
     private readonly plugins: AuroraPlugin[] = [];
     private readonly playerRegistry: PlayerRegistry;
     private readonly componentRegistry = new PlayerComponentRegistry();
@@ -79,8 +84,10 @@ export class ApplicationFactory {
         this.instanceContainer.register(PlayerComponentRegistry, this.componentRegistry);
         this.instanceContainer.register(PlayerExtenderRegistry, this.extenderRegistry);
         this.flowHandler = new ControllerFlowHandler(this.instanceContainer);
+        this.weaver = new AspectWeaver(this.instanceContainer, this.flowHandler);
         this.eventBinder = new EventBinder(platformDriver, this.flowHandler, this.playerRegistry);
         this.rpcBinder = new RpcBinder(platformDriver, this.flowHandler, this.playerRegistry);
+        this.keybindBinder = new KeybindBinder(platformDriver, this.flowHandler);
         this.applicationRef = {
             start: this.start.bind(this),
             get: this.get.bind(this),
@@ -133,6 +140,7 @@ export class ApplicationFactory {
 
         this.bindControllerEvents();
         this.bindControllerRpcs();
+        this.bindControllerKeybinds();
 
         for (const plugin of this.plugins) {
             if (plugin.onBootstrap) {
@@ -161,13 +169,34 @@ export class ApplicationFactory {
         for (const unsub of this.lifecycleUnsubscribers.splice(0)) {
             try {
                 unsub();
-            } catch {
-            }
+            } catch {}
         }
+
+        // Before services go down, so component onDetach hooks can still reach
+        // the database they persist to.
+        await this.detachAllPlayers();
 
         await this.callLifecycle('onAppShutdown', signal as unknown);
 
         this.logger.info('[Aurora] Application closed');
+    }
+
+    /**
+     * Detaches every connected player on shutdown so each component's
+     * `onDetach` runs. Without this the hook only ever fires on a voluntary
+     * disconnect, and a resource stop or server restart silently discards
+     * whatever those hooks were meant to persist.
+     */
+    private async detachAllPlayers(): Promise<void> {
+        for (const player of this.playerRegistry.list()) {
+            try {
+                await this.playerRegistry.destroy(player.source);
+            } catch (error) {
+                this.logger.error(
+                    `[Aurora] Failed to detach player ${player.source} during shutdown: ${formatError(error)}`,
+                );
+            }
+        }
     }
 
     /**
@@ -187,20 +216,23 @@ export class ApplicationFactory {
      * Binds all controller events (decorated handlers) to the platform driver via EventBinder.
      */
     private bindControllerEvents(): void {
-        const controllersWithInstances: [Type, Record<string, unknown>][] = [];
-        for (const module of this.moduleWrappers.values()) {
-            for (const controllerType of module.controllers) {
-                controllersWithInstances.push([
-                    controllerType,
-                    this.instanceContainer.resolve(controllerType) as Record<string, unknown>,
-                ]);
-            }
-        }
-        this.eventBinder.bindControllerEvents(controllersWithInstances);
+        this.eventBinder.bindControllerEvents(this.collectControllers());
     }
 
     private bindControllerRpcs(): void {
+        this.rpcBinder.bindControllerRpcs(this.collectControllers());
+    }
+
+    private bindControllerKeybinds(): void {
+        this.keybindBinder.bindControllerKeybinds(this.collectControllers());
+    }
+
+    /**
+     * Resolves every registered controller, paired with its class, for the binders.
+     */
+    private collectControllers(): [Type, Record<string, unknown>][] {
         const controllersWithInstances: [Type, Record<string, unknown>][] = [];
+
         for (const module of this.moduleWrappers.values()) {
             for (const controllerType of module.controllers) {
                 controllersWithInstances.push([
@@ -209,7 +241,8 @@ export class ApplicationFactory {
                 ]);
             }
         }
-        this.rpcBinder.bindControllerRpcs(controllersWithInstances);
+
+        return controllersWithInstances;
     }
 
     /**
@@ -237,13 +270,13 @@ export class ApplicationFactory {
         }
 
         await this.instantiateModules();
+        this.weaveAspects();
         await this.callLifecycle('onAppInit');
 
         this.logger.info('[Aurora] Application initialized successfully.');
     }
 
-    private registerShutdownListeners(): void {
-    }
+    private registerShutdownListeners(): void {}
 
     /**
      * Recursively scans all modules, handles imports/exports and registers global modules.
@@ -385,6 +418,49 @@ export class ApplicationFactory {
     }
 
     /**
+     * Registers every `@Aspect()` provider and then arms the weaver, which
+     * weaves guards, advice and interceptors into the instances built so far.
+     *
+     * This runs after all providers exist so an aspect can advise a class that
+     * was instantiated before it, and so aspects can depend on ordinary
+     * services without those services escaping the weave.
+     */
+    private weaveAspects(): void {
+        for (const moduleWrapper of this.moduleWrappers.values()) {
+            for (const providerDef of moduleWrapper.metadata.providers ?? []) {
+                const aspectClass = this.findAspectClass(providerDef);
+                if (!aspectClass) continue;
+
+                const { provide } = normalizeProvider(providerDef);
+                if (!this.instanceContainer.has(provide)) continue;
+
+                this.weaver.registerAspect(aspectClass, this.instanceContainer.resolve(provide) as object);
+                this.logger.debug(`[Aurora] Registered aspect ${aspectClass.name}.`);
+            }
+        }
+
+        this.weaver.arm();
+    }
+
+    /**
+     * Returns the `@Aspect()`-marked class behind a provider definition, whether
+     * it was declared as a bare class or through `useClass`.
+     */
+    private findAspectClass(providerDef: Provider): Type | undefined {
+        const normalized = normalizeProvider(providerDef);
+        const candidates = ['useClass' in normalized ? normalized.useClass : undefined, normalized.provide];
+
+        for (const candidate of candidates) {
+            if (typeof candidate !== 'function') continue;
+            if (!Reflect.getMetadata(ASPECT_METADATA_KEY, candidate)) continue;
+
+            return candidate as Type;
+        }
+
+        return undefined;
+    }
+
+    /**
      * Walk every module's provider list and register any class marked with
      * {@link PlayerComponent} into {@link PlayerComponentRegistry}. The
      * module wrapper is remembered so per-player resolves have the right
@@ -509,12 +585,7 @@ export class ApplicationFactory {
             (instance as any)[key] = await this.resolveDependency(token, contextModule);
         }
 
-        // Wrap with method-level guard proxy
-        if (this.flowHandler.hasGuards(targetClass)) {
-            return this.flowHandler.wrapWithGuardsProxy(instance, targetClass);
-        }
-
-        return instance;
+        return this.weaver.weave(instance as object, targetClass);
     }
 
     /**
@@ -530,10 +601,6 @@ export class ApplicationFactory {
     ): Promise<unknown> {
         if (this.instanceContainer.has(token)) {
             return this.instanceContainer.resolve(token);
-        }
-
-        if (this.pendingResolutions.has(token)) {
-            return this.pendingResolutions.get(token)!;
         }
 
         if (seen.has(token)) {
@@ -552,6 +619,13 @@ export class ApplicationFactory {
 
         const normalized = normalizeProvider(providerDef);
         const scope = getProviderScope(providerDef);
+
+        // The in-flight cache exists to stop one singleton being built twice by
+        // concurrent resolutions. A transient must never share it: two players
+        // joining in the same tick would otherwise receive the same component.
+        if (scope === Scope.SINGLETON && this.pendingResolutions.has(token)) {
+            return this.pendingResolutions.get(token)!;
+        }
 
         // useValue is synchronous — no async race possible
         if ('useValue' in normalized && normalized.useValue !== undefined) {
@@ -593,6 +667,10 @@ export class ApplicationFactory {
 
             throw new Error(`[AuroraDI] Cannot resolve dependency for token "${getTokenName(token)}"`);
         })();
+
+        if (scope !== Scope.SINGLETON) {
+            return promise;
+        }
 
         this.pendingResolutions.set(token, promise);
         try {

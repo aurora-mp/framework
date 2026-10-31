@@ -1,5 +1,30 @@
-import { NUI_ID, WebViewEvents, WebviewRpcRequest, WebviewRpcResponse } from '@aurora-mp/core';
+import {
+    NUI_ID,
+    RpcError,
+    RpcErrorCode,
+    WebViewEvents,
+    WebviewRpcRequest,
+    WebviewRpcResponse,
+    type RpcWireError,
+} from '@aurora-mp/core/browser';
 import { IWebViewPlatform } from '../interfaces';
+
+function toWireError(err: unknown): RpcWireError {
+    if (err instanceof RpcError) return { message: err.message, code: err.code };
+    const message = err instanceof Error ? err.message : String(err);
+    return { message, code: RpcErrorCode.UNKNOWN };
+}
+
+function toRpcError(error: unknown, fallbackMessage: string): RpcError {
+    if (error && typeof error === 'object' && typeof (error as Partial<RpcWireError>).message === 'string') {
+        const wire = error as Partial<RpcWireError>;
+        return new RpcError(wire.message as string, typeof wire.code === 'string' ? wire.code : RpcErrorCode.UNKNOWN);
+    }
+    if (typeof error === 'string') {
+        return new RpcError(error, RpcErrorCode.UNKNOWN);
+    }
+    return new RpcError(fallbackMessage, RpcErrorCode.UNKNOWN);
+}
 
 /**
  * FiveM injects `GetParentResourceName` into every NUI page. Used as a runtime
@@ -158,8 +183,8 @@ export class WebviewService {
                 const wrappedHandler = async (...args: TArgs) => {
                     try {
                         return await handler(...args);
-                    } catch (err: any) {
-                        return { error: err.message ?? String(err) };
+                    } catch (err: unknown) {
+                        return { error: toWireError(err) };
                     }
                 };
                 mp.events.addProc(rpcName, wrappedHandler);
@@ -193,8 +218,8 @@ export class WebviewService {
                             } else {
                                 resp.error = `No handler registered for webview RPC "${req.name}"`;
                             }
-                        } catch (err: any) {
-                            resp.error = err?.message ?? String(err);
+                        } catch (err: unknown) {
+                            resp.error = toWireError(err).message;
                         }
 
                         mp.events.call(WebViewEvents.INVOKE_WEBVIEW_RPC_RESPONSE, JSON.stringify(resp));
@@ -250,16 +275,19 @@ export class WebviewService {
                     const args = Array.isArray(data.args) ? data.args : [];
 
                     (async () => {
-                        const payload: { reqId: string; result?: unknown; error?: string } = {
+                        const payload: { reqId: string; result?: unknown; error?: RpcWireError } = {
                             reqId: data.reqId,
                         };
                         if (!handler) {
-                            payload.error = `No handler registered for webview RPC "${data.event}"`;
+                            payload.error = {
+                                message: `No handler registered for webview RPC "${data.event}"`,
+                                code: RpcErrorCode.UNKNOWN,
+                            };
                         } else {
                             try {
                                 payload.result = await handler(...args);
-                            } catch (err: any) {
-                                payload.error = err?.message ?? String(err);
+                            } catch (err: unknown) {
+                                payload.error = toWireError(err);
                             }
                         }
 
@@ -281,12 +309,12 @@ export class WebviewService {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(body),
             });
-            if (!res.ok) throw new Error(`NUI callback "${name}" returned ${res.status}`);
+            if (!res.ok) throw new RpcError(`NUI callback "${name}" returned ${res.status}`, RpcErrorCode.DISPATCH_FAILED);
             const text = await res.text();
             if (!text) return undefined as T;
             const parsed = JSON.parse(text);
             if (parsed && typeof parsed === 'object' && 'error' in parsed && parsed.error) {
-                throw new Error(String(parsed.error));
+                throw toRpcError(parsed.error, `NUI callback "${name}" failed`);
             }
             return parsed as T;
         };

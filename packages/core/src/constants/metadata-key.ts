@@ -36,6 +36,13 @@ export const CONTROLLER_RPCS_KEY = Symbol.for('aurora:controller:rpcs');
 
 /**
  * @internal
+ * Symbol key for storing keybind metadata on controller classes.
+ * Each entry maps a method name to the key binding it is registered under.
+ */
+export const CONTROLLER_KEYBINDS_KEY = Symbol.for('aurora:controller:keybinds');
+
+/**
+ * @internal
  * Unique symbol used as the Reflect metadata key for storing guard classes
  * applied by the `@UseGuard` decorator on a target (class or method).
  */
@@ -70,3 +77,37 @@ export const INJECTABLE_SCOPE_OPTIONS = Symbol.for('aurora:injectable:scope:opti
  * Symbol key for metadata on individual event handler methods.
  */
 export const EVENT_HANDLER_KEY = Symbol.for('aurora:event:handler');
+
+/**
+ * @internal
+ * Symbol key marking a class as an aspect, i.e. a provider that contributes
+ * advice to be woven into other classes.
+ */
+export const ASPECT_METADATA_KEY = Symbol.for('aurora:aspect');
+
+/**
+ * @internal
+ * Symbol key storing the {@link AspectOptions} declared by the `@Aspect()` decorator.
+ */
+export const ASPECT_OPTIONS_KEY = Symbol.for('aurora:aspect:options');
+
+/**
+ * @internal
+ * Symbol key storing the advice declared on an aspect class. Each entry pairs an
+ * advice kind with the aspect method implementing it and the pointcut it matches.
+ */
+export const ASPECT_ADVICE_KEY = Symbol.for('aurora:aspect:advice');
+
+/**
+ * @internal
+ * Symbol key storing interceptor classes applied by the `@UseInterceptors()`
+ * decorator on a target (class or method).
+ */
+export const INTERCEPTORS_METADATA_KEY = Symbol.for('aurora:interceptors');
+
+/**
+ * @internal
+ * Symbol stamped on an instance once the weaver has processed it, so repeated
+ * weave passes stay idempotent.
+ */
+export const WOVEN_INSTANCE_KEY = Symbol.for('aurora:aspect:woven');

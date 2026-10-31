@@ -65,8 +65,13 @@ import 'reflect-metadata';
 import { createFiveMApplication } from '@aurora-mp/platform-fivem-server';
 import { AppModule } from './app.module';
 
-await createFiveMApplication(AppModule);
+const app = await createFiveMApplication(AppModule);
+await app.start();
 ```
+
+`createFiveMApplication` builds the module graph and resolves every provider, but
+it does not bind anything yet. `app.start()` is what registers your event, RPC and
+keybind handlers with the platform — skip it and no handler will ever fire.
 
 ## 4. Run it
 

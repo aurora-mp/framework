@@ -2,10 +2,10 @@
  * Test suite for ApplicationFactory and Aurora Dependency Injection system.
  * Covers all behaviors: provider lookup, modules, globals, custom tokens, parameter decorators, event binding, error handling.
  */
-import { Module, Controller, Injectable, Global, Inject } from '../decorators';
+import { Module, Controller, Injectable, Global, Inject, Aspect, Around } from '../decorators';
 import { CONTROLLER_EVENTS_KEY, CONTROLLER_PARAMS_KEY } from '../constants';
 import { EventType, MethodParamType, Scope } from '../enums';
-import { IPlatformDriver } from '../interfaces';
+import { IPlatformDriver, JoinPoint } from '../interfaces';
 
 import { ApplicationFactory } from './application.factory';
 
@@ -509,6 +509,69 @@ describe('ApplicationFactory', () => {
             const ctrl = await app.get(TestController);
             expect(ctrl.b).toBeInstanceOf(ServiceB);
             expect(ctrl.b.a).toBeInstanceOf(ServiceA);
+        });
+    });
+
+    describe('Aspects', () => {
+        it('weaves an aspect declared as a provider into matching providers and controllers', async () => {
+            const calls: string[] = [];
+
+            @Injectable()
+            class GreetingService {
+                public greet(name: string): string {
+                    return `hello ${name}`;
+                }
+            }
+
+            @Controller()
+            class GreetingController {
+                constructor(public readonly greeting: GreetingService) {}
+
+                public handle(): string {
+                    return this.greeting.greet('world');
+                }
+            }
+
+            @Aspect()
+            @Injectable()
+            class ShoutingAspect {
+                @Around({ classes: 'GreetingService', methods: 'greet' })
+                public shout(joinPoint: JoinPoint): unknown {
+                    calls.push(`${joinPoint.className}.${joinPoint.methodName}`);
+
+                    return String(joinPoint.proceed()).toUpperCase();
+                }
+            }
+
+            @Module({
+                providers: [GreetingService, ShoutingAspect],
+                controllers: [GreetingController],
+            })
+            class TestModule {}
+
+            const app = await ApplicationFactory.create(TestModule, mockPlatformDriver);
+            const ctrl = await app.get(GreetingController);
+
+            expect(ctrl.handle()).toBe('HELLO WORLD');
+            expect(calls).toEqual(['GreetingService.greet']);
+        });
+
+        it('does not weave anything when no aspect matches', async () => {
+            @Injectable()
+            class PlainService {
+                public value(): number {
+                    return 1;
+                }
+            }
+
+            @Module({ providers: [PlainService] })
+            class TestModule {}
+
+            const app = await ApplicationFactory.create(TestModule, mockPlatformDriver);
+            const service = await app.get(PlainService);
+
+            expect(Object.getOwnPropertyNames(service)).not.toContain('value');
+            expect(service.value()).toBe(1);
         });
     });
 

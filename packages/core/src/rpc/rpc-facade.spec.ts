@@ -122,7 +122,7 @@ describe('RpcFacade', () => {
                 throw new Error('secret internal detail');
             });
             const out = await wrapped();
-            expect(out).toEqual({ error: 'boom' });
+            expect(out).toEqual({ error: { message: 'boom', code: RpcErrorCode.UNKNOWN } });
         });
 
         it('forwards RpcError messages verbatim (public error surface)', async () => {
@@ -130,7 +130,9 @@ describe('RpcFacade', () => {
             const wrapped = facade.wrapHandler('fail', () => {
                 throw new RpcError('missing input', RpcErrorCode.BAD_TARGET);
             });
-            await expect(wrapped()).resolves.toEqual({ error: 'missing input' });
+            await expect(wrapped()).resolves.toEqual({
+                error: { message: 'missing input', code: RpcErrorCode.BAD_TARGET },
+            });
         });
 
         it('converts synchronous throws into promise rejections without hanging', async () => {

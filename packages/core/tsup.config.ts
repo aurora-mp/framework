@@ -2,7 +2,7 @@ import { defineConfig } from 'tsup';
 import packageJson from './package.json' assert { type: 'json' };
 
 export default defineConfig({
-    entry: ['src/index.ts'],
+    entry: ['src/index.ts', 'src/browser.ts'],
     format: ['esm'],
     splitting: false,
     sourcemap: false,

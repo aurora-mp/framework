@@ -23,7 +23,7 @@
         "build": "tsup"
     },
     "devDependencies": {
-        "@types/node": "^25.0.3",
+        "@types/node": "^26.1.1",
         "tsup": "^8.5.1"
     },
     "dependencies": {

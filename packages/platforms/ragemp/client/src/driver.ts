@@ -25,8 +25,14 @@ class RageWebViewWrapper implements IWebView {
             }, 5000);
 
             this.pendingWebviewRpcs.set(id, {
-                resolve: (v) => { clearTimeout(timer); resolve(v as T); },
-                reject:  (r) => { clearTimeout(timer); reject(r); },
+                resolve: (v) => {
+                    clearTimeout(timer);
+                    resolve(v as T);
+                },
+                reject: (r) => {
+                    clearTimeout(timer);
+                    reject(r);
+                },
             });
 
             this.webview.call(WebViewEvents.INVOKE_WEBVIEW_RPC, JSON.stringify(request));
@@ -45,7 +51,10 @@ class RageWebViewWrapper implements IWebView {
  */
 export class RageClientDriver implements IPlatformDriver {
     private webviews = new Map<string | number, RageWebViewWrapper>();
-    private readonly pendingWebviewRpcs = new Map<string, { resolve: (v: unknown) => void; reject: (r: unknown) => void }>();
+    private readonly pendingWebviewRpcs = new Map<
+        string,
+        { resolve: (v: unknown) => void; reject: (r: unknown) => void }
+    >();
     private nextRpcId = 0;
 
     constructor() {
@@ -68,15 +77,18 @@ export class RageClientDriver implements IPlatformDriver {
         });
 
         // Proxy server→webview RPC: server calls player.callProc(INVOKE_WEBVIEW_RPC, webviewId, method, ...args)
-        mp.events.addProc(WebViewEvents.INVOKE_WEBVIEW_RPC, async (_player: PlayerMp, webviewId: string | number, method: string, ...args: unknown[]) => {
-            const webview = this.webviews.get(webviewId);
-            if (!webview) return { error: `WebView "${webviewId}" not found` };
-            try {
-                return await webview.invoke(method, ...args);
-            } catch (err) {
-                return { error: (err as Error).message };
-            }
-        });
+        mp.events.addProc(
+            WebViewEvents.INVOKE_WEBVIEW_RPC,
+            async (_player: PlayerMp, webviewId: string | number, method: string, ...args: unknown[]) => {
+                const webview = this.webviews.get(webviewId);
+                if (!webview) return { error: `WebView "${webviewId}" not found` };
+                try {
+                    return await webview.invoke(method, ...args);
+                } catch (err) {
+                    return { error: (err as Error).message };
+                }
+            },
+        );
 
         // Resolve or reject pending client->webview RPC calls when the webview responds
         mp.events.add(WebViewEvents.INVOKE_WEBVIEW_RPC_RESPONSE, (rawPayload: string) => {
@@ -112,12 +124,7 @@ export class RageClientDriver implements IPlatformDriver {
         _hidden: boolean = false,
     ): IWebView {
         const webview = mp.browsers.new(url);
-        const handle = new RageWebViewWrapper(
-            id,
-            webview,
-            this.pendingWebviewRpcs,
-            () => this.generateRpcId(),
-        );
+        const handle = new RageWebViewWrapper(id, webview, this.pendingWebviewRpcs, () => this.generateRpcId());
 
         this.webviews.set(id, handle);
 

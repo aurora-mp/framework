@@ -1,8 +1,64 @@
 import { EventMetadata, RpcMetadata, Type } from '../types';
 import { ExecutionContext, Guard, ILogger, MethodParameter } from '../interfaces';
-import { MethodParamType } from '../enums';
+import { EventType, MethodParamType, RpcType } from '../enums';
 import { GUARDS_METADATA_KEY, LOGGER_SERVICE } from '../constants';
 import { Container } from '../di';
+import { isPromiseLike } from '../utils';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null;
+}
+
+/**
+ * Number of arguments the transport prepends before the handler's own payload.
+ * Only the client-event surfaces hand the player in slot 0; every other driver
+ * callback delivers the payload at slot 0.
+ */
+function leadingArgCount(handler: EventMetadata | RpcMetadata): number {
+    return handler.type === EventType.ON_CLIENT || handler.type === RpcType.ON_CLIENT ? 1 : 0;
+}
+
+/** Some transports deliver an object payload pre-stringified. */
+function coercePayload(value: unknown): unknown {
+    if (typeof value !== 'string') {
+        return value;
+    }
+
+    try {
+        return JSON.parse(value);
+    } catch {
+        return value;
+    }
+}
+
+function resolveParam(param: MethodParameter, context: ExecutionContext, payloadArgs: readonly unknown[]): unknown {
+    switch (param.type) {
+        case MethodParamType.PLAYER:
+            return param.data ? (context.player as Record<string, unknown> | undefined)?.[param.data] : context.player;
+
+        case MethodParamType.SOURCE:
+            return context.source;
+
+        case MethodParamType.PAYLOAD: {
+            const payload = coercePayload(payloadArgs[0]);
+
+            if (!param.data) {
+                return payload;
+            }
+
+            return isRecord(payload) ? payload[param.data] : undefined;
+        }
+
+        case MethodParamType.PARAM: {
+            const payload = coercePayload(payloadArgs[0]);
+
+            return isRecord(payload) ? payload[param.data as string] : undefined;
+        }
+
+        default:
+            throw new Error(`Unknown parameter type ${(param as { type: string }).type}`);
+    }
+}
 
 /**
  * Orchestrates the execution pipeline for controller/service methods:
@@ -29,118 +85,91 @@ export class ControllerFlowHandler {
         }
 
         const sorted: MethodParameter[] = [...handler.params].sort((a, b) => a.index - b.index);
-        const rawArgs = context.args;
         const decoratedIndices = new Set(sorted.map((p) => p.index));
-        const outOfBandCount = sorted.filter((p) => p.type === MethodParamType.SOURCE).length;
-        const highestDecoratedIndex = sorted.length ? sorted[sorted.length - 1]!.index : -1;
-        const totalSlots = Math.max(highestDecoratedIndex + 1, rawArgs.length + outOfBandCount);
-        const args: unknown[] = new Array(totalSlots);
-        let rawIdx = 0;
-        for (let i = 0; i < totalSlots; i++) {
-            if (decoratedIndices.has(i)) continue;
-            if (rawIdx < rawArgs.length) args[i] = rawArgs[rawIdx++];
+        const highestDecoratedIndex = sorted[sorted.length - 1]!.index;
+
+        const payloadArgs = context.args.slice(leadingArgCount(handler));
+
+        // @Payload()/@Param() both read the first payload argument, so it must
+        // not also be handed to an undecorated parameter.
+        const readsPayload = sorted.some((p) => p.type === MethodParamType.PAYLOAD || p.type === MethodParamType.PARAM);
+        const positional = readsPayload ? payloadArgs.slice(1) : payloadArgs;
+
+        const args: unknown[] = [];
+        let next = 0;
+
+        for (let index = 0; index <= highestDecoratedIndex; index++) {
+            if (decoratedIndices.has(index)) {
+                continue;
+            }
+
+            args[index] = positional[next++];
         }
 
         for (const param of sorted) {
-            let value: unknown;
-            switch (param.type) {
-                case MethodParamType.PLAYER:
-                    value = param.data ? (context.player as any)?.[param.data] : context.player;
-                    break;
+            args[param.index] = resolveParam(param, context, payloadArgs);
+        }
 
-                case MethodParamType.PAYLOAD:
-                    let rawPayload = rawArgs[1];
-                    if (typeof rawPayload === 'string') {
-                        try {
-                            rawPayload = JSON.parse(rawPayload);
-                        } catch {}
-                    }
-
-                    if (rawPayload != null && typeof rawPayload === 'object') {
-                        value = param.data ? (rawPayload as any)[param.data] : rawPayload;
-                    } else {
-                        value = rawArgs.slice(1);
-                    }
-
-                    break;
-
-                case MethodParamType.PARAM:
-                    const obj = rawArgs[1];
-                    if (obj != null && typeof obj === 'object') {
-                        value = (obj as any)?.[param.data as string];
-                    } else {
-                        value = rawArgs[param.index];
-                    }
-                    break;
-
-                case MethodParamType.SOURCE:
-                    value = context.source;
-                    break;
-
-                default:
-                    throw new Error(`Unknown parameter type ${(param as any).type}`);
-            }
-            args[param.index] = value;
+        while (next < positional.length) {
+            args.push(positional[next++]);
         }
 
         return args;
     }
 
     public async canActivate(context: ExecutionContext): Promise<boolean> {
-        const targetClass = context.getClass();
-        const handler = context.getHandler();
+        const guards = this.collectGuards(context.getClass(), context.getHandler().name);
 
+        return this.runGuards(guards, context);
+    }
+
+    /**
+     * Resolves the guards protecting a single method, class-level guards first.
+     *
+     * @param targetClass The class declaring the method.
+     * @param methodName The method to look up.
+     */
+    public collectGuards(targetClass: Type, methodName: string): Type<Guard>[] {
         const classGuards: Type<Guard>[] = Reflect.getMetadata(GUARDS_METADATA_KEY, targetClass) || [];
         const methodGuards: Type<Guard>[] =
-            Reflect.getMetadata(GUARDS_METADATA_KEY, targetClass.prototype, handler.name) || [];
+            Reflect.getMetadata(GUARDS_METADATA_KEY, targetClass.prototype, methodName) || [];
 
-        const allGuards = [...classGuards, ...methodGuards];
-        for (const guard of allGuards) {
-            const instance = this.container.resolve<Guard>(guard);
-            const allowed = await instance.canActivate(context);
+        return [...classGuards, ...methodGuards];
+    }
+
+    /**
+     * Runs guards in order, short-circuiting on the first denial.
+     *
+     * Stays synchronous while the guards do, so a synchronous guard on a
+     * synchronous method does not force the call to become a promise.
+     *
+     * @param guards The guards to run.
+     * @param context The context handed to each guard.
+     * @returns `true` when every guard allowed the call.
+     */
+    public runGuards(guards: readonly Type<Guard>[], context: ExecutionContext): boolean | Promise<boolean> {
+        for (let index = 0; index < guards.length; index++) {
+            const guard = guards[index]!;
+            const allowed = this.container.resolve<Guard>(guard).canActivate(context);
+
+            if (isPromiseLike(allowed)) {
+                return Promise.resolve(allowed).then((value) => {
+                    if (!value) {
+                        this.logDenial(guard, context);
+                        return false;
+                    }
+
+                    return this.runGuards(guards.slice(index + 1), context);
+                });
+            }
 
             if (!allowed) {
-                this.logger.debug(`[Aurora] Access denied by ${guard.name} on ${targetClass.name}.${handler.name}`);
+                this.logDenial(guard, context);
                 return false;
             }
         }
 
         return true;
-    }
-
-    public wrapWithGuardsProxy<T extends object>(instance: T, targetClass: Type): T {
-        const methodNames = Object.getOwnPropertyNames(targetClass.prototype).filter(
-            (name) => name !== 'constructor' && typeof instance[name as keyof T] === 'function',
-        );
-
-        return new Proxy(instance, {
-            get: (obj, prop, receiver) => {
-                if (typeof prop !== 'string' || !methodNames.includes(prop)) {
-                    return Reflect.get(obj, prop, receiver);
-                }
-
-                const original = Reflect.get(obj, prop, receiver) as Function;
-
-                return async (...args: any[]) => {
-                    const ctx: ExecutionContext = {
-                        name: `${targetClass.name}.${prop}`,
-                        args,
-                        payload: args[1] ?? args[0],
-                        player: args[0],
-                        getClass: () => targetClass,
-                        getHandler: () => targetClass.prototype[prop],
-                        getPlayer: () => args[0],
-                    };
-
-                    if (!(await this.canActivate(ctx))) {
-                        this.logger.warn(`[Aurora] Access denied to ${ctx.name}`);
-                        return;
-                    }
-
-                    return original.apply(obj, args);
-                };
-            },
-        });
     }
 
     public hasGuards(targetClass: Type): boolean {
@@ -151,6 +180,12 @@ export class ControllerFlowHandler {
 
         return Object.getOwnPropertyNames(proto).some(
             (m) => m !== 'constructor' && (Reflect.getMetadata(GUARDS_METADATA_KEY, proto, m) || []).length > 0,
+        );
+    }
+
+    private logDenial(guard: Type<Guard>, context: ExecutionContext): void {
+        this.logger.debug(
+            `[Aurora] Access denied by ${guard.name} on ${context.getClass().name}.${context.getHandler().name}`,
         );
     }
 }

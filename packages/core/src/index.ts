@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 
+export * from './aspect';
 export * from './bootstrap';
 export * from './constants';
 export * from './decorators';

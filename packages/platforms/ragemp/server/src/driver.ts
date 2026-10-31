@@ -5,6 +5,7 @@ import {
     RpcFacade,
     type RpcFacadeOptions,
     Unsubscribe,
+    toRpcError,
 } from '@aurora-mp/core';
 
 export interface RageServerDriverOptions extends Pick<RpcFacadeOptions, 'timeoutMs' | 'genericErrorMessage'> {
@@ -27,9 +28,7 @@ export class RageServerDriver implements IPlatformDriver<PlayerMp> {
         const facadeOptions: RpcFacadeOptions = {
             onError: (error, context) => this.onErrorHook?.(error, context),
             ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-            ...(options.genericErrorMessage !== undefined
-                ? { genericErrorMessage: options.genericErrorMessage }
-                : {}),
+            ...(options.genericErrorMessage !== undefined ? { genericErrorMessage: options.genericErrorMessage } : {}),
         };
         this.facade = new RpcFacade(facadeOptions);
     }
@@ -49,8 +48,7 @@ export class RageServerDriver implements IPlatformDriver<PlayerMp> {
         for (const { name, cb } of this.listeners) {
             try {
                 mp.events.remove(name, cb);
-            } catch {
-            }
+            } catch {}
         }
         this.listeners.length = 0;
     }
@@ -197,27 +195,29 @@ export class RageServerDriver implements IPlatformDriver<PlayerMp> {
         });
     }
 
-    public onRpcServer(
-        rpcName: string,
-        handler: (...args: unknown[]) => Promise<unknown> | unknown,
-    ): Unsubscribe {
+    public onRpcServer(rpcName: string, handler: (...args: unknown[]) => Promise<unknown> | unknown): Unsubscribe {
         const wrapped = this.facade.wrapHandler(rpcName, handler);
         const proc = async (player: unknown, ...allArgs: unknown[]) => {
             const previous = this.currentPlayer;
-            const sourceId = isPlayer(player) ? player.id : typeof player === 'number' ? player : typeof allArgs[0] === 'number' ? allArgs[0] : undefined;
+            const sourceId = isPlayer(player)
+                ? player.id
+                : typeof player === 'number'
+                  ? player
+                  : typeof allArgs[0] === 'number'
+                    ? allArgs[0]
+                    : undefined;
             const payloadArgs =
                 typeof player === 'object' && !isPlayer(player) && typeof allArgs[0] === 'number'
                     ? allArgs.slice(1)
                     : allArgs;
-            const resolvedPlayer = sourceId !== undefined ? mp.players.at(sourceId) ?? undefined : undefined;
+            const resolvedPlayer = sourceId !== undefined ? (mp.players.at(sourceId) ?? undefined) : undefined;
             if (resolvedPlayer) this.currentPlayer = resolvedPlayer;
 
             try {
                 const { result, error } = await wrapped(...payloadArgs);
-                if (error != null) throw new RpcError(error, RpcErrorCode.CLIENT_ERROR);
+                if (error != null) throw toRpcError(error, 'Client RPC handler failed');
                 return result ?? null;
-            }
-            finally {
+            } finally {
                 this.currentPlayer = previous;
             }
         };
@@ -225,8 +225,7 @@ export class RageServerDriver implements IPlatformDriver<PlayerMp> {
         const unsub: Unsubscribe = () => {
             try {
                 mp.events.addProc(rpcName, async () => null);
-            } catch {
-            }
+            } catch {}
         };
         return unsub;
     }
@@ -238,8 +237,7 @@ export class RageServerDriver implements IPlatformDriver<PlayerMp> {
         return () => {
             try {
                 mp.events.remove(eventName, cb);
-            } catch {
-            }
+            } catch {}
             const idx = this.listeners.indexOf(entry);
             if (idx >= 0) this.listeners.splice(idx, 1);
         };

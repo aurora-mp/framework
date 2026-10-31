@@ -1,10 +1,22 @@
 import { EventType } from '../enums';
+import { runWithInvocation } from '../aspect';
 import { CONTROLLER_EVENTS_KEY, CONTROLLER_PARAMS_KEY, GUARDS_METADATA_KEY } from '../constants';
 import type { ExecutionContext, ILogger, IPlatformDriver } from '../interfaces';
 import { decodePlayerRefs } from '../player/player-entity-ref';
 import { PlayerRegistry } from '../player/player-registry';
 import { EventMetadata, Type } from '../types';
 import { ControllerFlowHandler } from './controller-flow.handler';
+
+/**
+ * Whether a {@link PlayerEntityRef} arriving on this transport may be resolved
+ * into a live `PlayerEntity`.
+ *
+ * @param type The event type.
+ * @returns `true` if the transport is trusted, `false` otherwise.
+ */
+function isTrustedTransport(type: EventType): boolean {
+    return type === EventType.ON || type === EventType.ON_SERVER;
+}
 
 /**
  * EventBinder attaches decorated controller events to the platform driver.
@@ -93,11 +105,12 @@ export class EventBinder {
         return async (...rawArgs: unknown[]) => {
             const capturedSource = this.platformDriver.getInvocationSource?.();
             try {
-                const args = decodePlayerRefs(rawArgs, this.playerRegistry);
+                const args = isTrustedTransport(handler.type)
+                    ? decodePlayerRefs(rawArgs, this.playerRegistry)
+                    : rawArgs;
                 const wrappedPlayer =
                     capturedSource !== undefined ? this.playerRegistry?.get(capturedSource) : undefined;
-                const contextPlayer =
-                    wrappedPlayer ?? (handler.type === EventType.ON_CLIENT ? args[0] : undefined);
+                const contextPlayer = wrappedPlayer ?? (handler.type === EventType.ON_CLIENT ? args[0] : undefined);
 
                 const context: ExecutionContext = {
                     name: handler.name,
@@ -117,7 +130,10 @@ export class EventBinder {
                 }
 
                 const methodArgs = this.flowHandler.createArgs(context, handler);
-                await (instance[handler.methodName] as (...a: unknown[]) => Promise<void> | void)(...methodArgs);
+                await runWithInvocation(
+                    { target: instance, methodName: handler.methodName, context, guardsChecked: true },
+                    () => (instance[handler.methodName] as (...a: unknown[]) => Promise<void> | void)(...methodArgs),
+                );
             } catch (error) {
                 const source = (instance as { constructor: { name: string } }).constructor.name;
                 const detail = error instanceof Error ? error.message : String(error);

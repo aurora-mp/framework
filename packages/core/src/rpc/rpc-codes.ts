@@ -18,6 +18,8 @@ export const RpcErrorCode = {
     PLAYER_DROPPED: 'RPC_PLAYER_DROPPED',
     /** The platform failed to dispatch the outbound envelope. */
     DISPATCH_FAILED: 'RPC_DISPATCH_FAILED',
+    /** A guard denied access to the RPC. */
+    FORBIDDEN: 'RPC_FORBIDDEN',
     /** Generic catch-all for otherwise unclassified transport errors. */
     UNKNOWN: 'RPC_ERROR',
 } as const;

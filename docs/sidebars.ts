@@ -28,8 +28,10 @@ const sidebars = {
                 'fundamentals/modules',
                 'fundamentals/controllers',
                 'fundamentals/guards',
+                'fundamentals/aspects',
                 'fundamentals/lifecycle-hooks',
                 'fundamentals/rpc',
+                'fundamentals/keybinds',
             ],
         },
         {

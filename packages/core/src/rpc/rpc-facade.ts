@@ -14,6 +14,18 @@ export interface RpcErrorContext {
 }
 
 /**
+ * Wire-safe representation of an {@link RpcError}. Carries the `code` alongside
+ * the `message` so a peer reconstructing the error keeps the original code
+ * instead of falling back to a transport-invented one.
+ *
+ * @public
+ */
+export interface RpcWireError {
+    readonly message: string;
+    readonly code: string;
+}
+
+/**
  * Options controlling {@link RpcFacade} behaviour.
  *
  * @public
@@ -61,6 +73,31 @@ export interface RpcInvocation<T> {
 }
 
 const DEFAULT_TIMEOUT_MS = 10_000;
+/**
+ * Reconstructs an {@link RpcError} from a wire error, tolerating malformed and
+ * legacy (bare string) payloads.
+ *
+ * Every driver needs this on its inbound response path, so it lives here rather
+ * than being reimplemented per platform.
+ *
+ * @param error The `error` field as it arrived from the peer.
+ * @param fallbackMessage Message to use when the payload carries none.
+ * @public
+ */
+export function toRpcError(error: unknown, fallbackMessage: string): RpcError {
+    if (error && typeof error === 'object' && typeof (error as Partial<RpcWireError>).message === 'string') {
+        const wire = error as Partial<RpcWireError>;
+
+        return new RpcError(wire.message as string, typeof wire.code === 'string' ? wire.code : RpcErrorCode.UNKNOWN);
+    }
+
+    if (typeof error === 'string') {
+        return new RpcError(error, RpcErrorCode.UNKNOWN);
+    }
+
+    return new RpcError(fallbackMessage, RpcErrorCode.UNKNOWN);
+}
+
 const DEFAULT_GENERIC_ERROR = 'Internal server error';
 
 interface PendingRpc {
@@ -73,9 +110,9 @@ interface PendingRpc {
  * Wraps outbound RPC invocations and inbound handlers with timeout, cancellation,
  * and error normalisation. Drivers should instantiate one per platform driver
  * instance and use it to implement the {@link IPlatformDriver} RPC methods.
-  *
-  * @public
-*/
+ *
+ * @public
+ */
 export class RpcFacade {
     private readonly pending = new Map<number, Set<PendingRpc>>();
     private readonly timeoutMs: number;
@@ -151,15 +188,18 @@ export class RpcFacade {
     public wrapHandler<TArgs extends unknown[], TResult>(
         rpcName: string,
         handler: (...args: TArgs) => Promise<TResult> | TResult,
-    ): (...args: TArgs) => Promise<{ result?: TResult; error?: string }> {
+    ): (...args: TArgs) => Promise<{ result?: TResult; error?: RpcWireError }> {
         return async (...args: TArgs) => {
             try {
                 const result = await handler(...args);
                 return { result };
             } catch (error: unknown) {
                 this.reportError(error, { rpcName });
-                const message = error instanceof RpcError ? error.message : this.genericErrorMessage;
-                return { error: message };
+                const wireError: RpcWireError =
+                    error instanceof RpcError
+                        ? { message: error.message, code: error.code }
+                        : { message: this.genericErrorMessage, code: RpcErrorCode.UNKNOWN };
+                return { error: wireError };
             }
         };
     }
