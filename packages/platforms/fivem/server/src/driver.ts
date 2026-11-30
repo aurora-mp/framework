@@ -5,7 +5,6 @@ import {
     RpcErrorCode,
     RpcFacade,
     type RpcFacadeOptions,
-    type RpcWireError,
     Unsubscribe,
     toRpcError,
 } from '@aurora-mp/core';
@@ -94,6 +93,13 @@ export class FiveMServerDriver implements IPlatformDriver<number> {
             this.pendingRequests.delete(key);
             pending.reject(new RpcError('Driver disposed', RpcErrorCode.DISPOSED));
         }
+    }
+
+    public cancelPlayerRpcs(player: number, reason: string): void {
+        const normalized = normalizePlayer(player);
+        if (normalized === undefined) return;
+
+        this.facade.cancelPlayer(normalized, reason);
     }
 
     public getInvocationSource(): number | undefined {
@@ -249,6 +255,16 @@ export class FiveMServerDriver implements IPlatformDriver<number> {
             const player = normalizePlayer(source);
             if (player !== undefined) listener(player);
         });
+    }
+
+    public getConnectedPlayers(): number[] {
+        try {
+            return getPlayers()
+                .map((id) => normalizePlayer(Number(id)))
+                .filter((id): id is number => id !== undefined);
+        } catch {
+            return [];
+        }
     }
 
     public onPlayerDrop(listener: (source: number, reason?: string) => void): Unsubscribe {

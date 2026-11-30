@@ -1,12 +1,13 @@
 {
+	"extends": "./tsconfig.base.json",
 	"compilerOptions": {
 		"baseUrl": ".",
-		"target": "esnext",
-		"module": "CommonJS",
 		"types": [
 			"jest"
 		],
+		"module": "CommonJS",
 		"moduleResolution": "Node",
+		"noEmit": true,
 		"paths": {
 			"@client/*": [
 				"packages/client/src/*"
@@ -19,16 +20,19 @@
 			],
 			"@webview/*": [
 				"packages/webview/src/*"
+			],
+			"@aurora-mp/core": [
+				"packages/core/src/index.ts"
+			],
+			"@aurora-mp/core/browser": [
+				"packages/core/src/browser.ts"
 			]
-		},
-		"esModuleInterop": true,
-		"experimentalDecorators": true,
-		"emitDecoratorMetadata": true,
+		}
 	},
 	"include": [
 		"packages/client/src/**/*",
 		"packages/core/src/**/*",
 		"packages/server/src/**/*",
-		"packages/webview/src/**/*",
+		"packages/webview/src/**/*"
 	]
 }

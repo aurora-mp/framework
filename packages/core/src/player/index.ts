@@ -1,6 +1,6 @@
 export { PlayerEntity } from './player';
 
-export { encodePlayerRefs, decodePlayerRefs, isPlayerEntityRef } from './player-entity-ref';
+export { encodePlayerRefs, decodePlayerRefs, decodeRemotePlayerRefs, isPlayerEntityRef } from './player-entity-ref';
 export type { PlayerEntityRef } from './player-entity-ref';
 
 export {

@@ -40,3 +40,27 @@ export function decodePlayerRefs(args: readonly unknown[], registry: PlayerRegis
     if (!registry) return args as unknown[];
     return args.map((arg) => (isPlayerEntityRef(arg) ? registry.get(arg.source) : arg));
 }
+
+/**
+ * Resolves refs that a remote peer sent, binding them to that peer.
+ *
+ * A ref is a plain `{ kind, source }` object, so anything that can emit an event
+ * can mint one. When the invocation has a known sender, only a ref naming that
+ * sender is resolved; every other ref is replaced with `undefined` rather than
+ * passed through, so a forgery cannot reach a handler as a look-alike object.
+ *
+ * @param args The raw arguments as they arrived.
+ * @param registry Registry used to resolve a ref into a live entity.
+ * @param source The sender's platform id, if the transport reported one.
+ */
+export function decodeRemotePlayerRefs(
+    args: readonly unknown[],
+    registry: PlayerRegistry | undefined,
+    source: number | undefined,
+): unknown[] {
+    return args.map((arg) => {
+        if (!isPlayerEntityRef(arg)) return arg;
+        if (!registry || source === undefined || arg.source !== source) return undefined;
+        return registry.get(arg.source);
+    });
+}

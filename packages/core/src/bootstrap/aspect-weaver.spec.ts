@@ -2,13 +2,28 @@ import 'reflect-metadata';
 import { AspectWeaver } from './aspect-weaver';
 import { ControllerFlowHandler } from './controller-flow.handler';
 import { Container } from '../di';
-import { After, AfterReturning, AfterThrowing, Around, Aspect, Before, UseInterceptors } from '../decorators';
-import { GUARDS_METADATA_KEY, LOGGER_SERVICE } from '../constants';
+import {
+    After,
+    AfterReturning,
+    Controller,
+    AfterThrowing,
+    Around,
+    Aspect,
+    Before,
+    SetMetadata,
+    UseInterceptors,
+} from '../decorators';
+import { CONTROLLER_EVENTS_KEY, GUARDS_METADATA_KEY, LOGGER_SERVICE } from '../constants';
 import type { ExecutionContext, Guard, ILogger, Interceptor, JoinPoint } from '../interfaces';
-import { runWithInvocation } from '../aspect';
+import { runWithInvocation } from '../aspect/invocation-context';
+import { registerHandlerMetadataKey } from './handler-metadata';
 import { Type } from '../types';
 
 const trace: string[] = [];
+
+function isThenable(value: unknown): boolean {
+    return typeof (value as PromiseLike<unknown> | undefined)?.then === 'function';
+}
 
 class SyncService {
     public double(value: number): number {
@@ -27,6 +42,12 @@ class SyncService {
 class AsyncService {
     public async load(id: string): Promise<string> {
         return `loaded:${id}`;
+    }
+}
+
+class RejectingService {
+    public async load(): Promise<string> {
+        throw new Error('async boom');
     }
 }
 
@@ -96,6 +117,30 @@ class ArgumentRewritingAspect {
 }
 
 @Aspect()
+class DetachedAuditAspect {
+    @AfterReturning({ classes: 'SyncService', methods: 'double' }, { detached: true })
+    public async audit(_joinPoint: JoinPoint, result: unknown): Promise<void> {
+        trace.push(`detached:${String(result)}`);
+    }
+}
+
+@Aspect()
+class DetachedFailingAspect {
+    @AfterReturning({ classes: 'SyncService', methods: 'double' }, { detached: true })
+    public async boom(): Promise<void> {
+        throw new Error('detached exploded');
+    }
+}
+
+@Aspect()
+class AsyncTracingAspect {
+    @Before({ classes: 'SyncService', methods: 'double' })
+    public async before(): Promise<void> {
+        trace.push('async-before');
+    }
+}
+
+@Aspect()
 class FailingAspect {
     @AfterReturning({ classes: 'SyncService', methods: 'double' })
     public afterReturning(): void {
@@ -131,6 +176,22 @@ class DenyGuard implements Guard {
 class GuardedService {
     public run(): string {
         return 'ran';
+    }
+}
+
+class GuardedAsyncService {
+    public async run(): Promise<string> {
+        return 'ran';
+    }
+}
+
+@Aspect()
+class PromiseDroppingAspect {
+    @Around({ classes: ['AsyncService', 'RejectingService'], methods: 'load' })
+    public around(joinPoint: JoinPoint): unknown {
+        joinPoint.proceed();
+
+        return 'dropped';
     }
 }
 
@@ -297,6 +358,228 @@ describe('AspectWeaver', () => {
         Reflect.deleteMetadata(GUARDS_METADATA_KEY, GuardedService);
     });
 
+    it('does not re-enter advice when advice calls a woven dependency', () => {
+        class Logger {
+            public write(message: string): string {
+                trace.push(`log:${message}`);
+                return message;
+            }
+        }
+
+        const logger = new Logger();
+
+        @Aspect()
+        class LoggingAspect {
+            @Around({ classes: '*' })
+            public around(joinPoint: JoinPoint): unknown {
+                logger.write(joinPoint.methodName);
+                return joinPoint.proceed();
+            }
+        }
+
+        const weaver = createWeaver([LoggingAspect]);
+        weaver.weave(logger, Logger);
+        const instance = new SyncService();
+        weaver.weave(instance, SyncService);
+
+        expect(instance.double(2)).toBe(4);
+        expect(trace).toEqual(['log:double']);
+    });
+
+    it('does not weave guards onto framework lifecycle hooks', () => {
+        class HookedService {
+            public onAppInit(): string {
+                return 'init';
+            }
+
+            public onDetach(): string {
+                return 'detach';
+            }
+
+            public work(): string {
+                return 'work';
+            }
+        }
+
+        Reflect.defineMetadata(GUARDS_METADATA_KEY, [DenyGuard], HookedService);
+
+        const instance = new HookedService();
+        createWeaver().weave(instance, HookedService);
+
+        expect(instance.onAppInit()).toBe('init');
+        expect(instance.onDetach()).toBe('detach');
+        expect(instance.work()).toBeUndefined();
+
+        Reflect.deleteMetadata(GUARDS_METADATA_KEY, HookedService);
+    });
+
+    describe('class-level guards on a controller', () => {
+        @Controller()
+        class GuardedController {
+            public onEvent(): string {
+                return this.helper();
+            }
+
+            public helper(): string {
+                return 'helped';
+            }
+        }
+
+        Reflect.defineMetadata(CONTROLLER_EVENTS_KEY, [{ methodName: 'onEvent' }], GuardedController);
+
+        beforeEach(() => {
+            Reflect.defineMetadata(GUARDS_METADATA_KEY, [DenyGuard], GuardedController);
+        });
+
+        afterEach(() => {
+            Reflect.deleteMetadata(GUARDS_METADATA_KEY, GuardedController);
+            Reflect.deleteMetadata(GUARDS_METADATA_KEY, GuardedController.prototype, 'helper');
+        });
+
+        it('still protects a dispatcher-reachable handler', () => {
+            const instance = new GuardedController();
+            createWeaver().weave(instance, GuardedController);
+
+            expect(instance.onEvent()).toBeUndefined();
+        });
+
+        it('leaves a non-handler helper callable from inside a handler', () => {
+            const instance = new GuardedController();
+            createWeaver().weave(instance, GuardedController);
+
+            expect(instance.helper()).toBe('helped');
+        });
+
+        it('still honours a method-level guard on a non-handler helper', () => {
+            Reflect.defineMetadata(GUARDS_METADATA_KEY, [DenyGuard], GuardedController.prototype, 'helper');
+
+            const instance = new GuardedController();
+            createWeaver().weave(instance, GuardedController);
+
+            expect(instance.helper()).toBeUndefined();
+        });
+
+        it('protects a handler registered under an externally registered key', () => {
+            const EXTERNAL_KEY = 'spec:external:handler';
+            registerHandlerMetadataKey(EXTERNAL_KEY);
+
+            @Controller()
+            class ExternalController {
+                public run(): string {
+                    return 'ran';
+                }
+
+                public helper(): string {
+                    return 'helped';
+                }
+            }
+
+            Reflect.defineMetadata(EXTERNAL_KEY, { methodName: 'run' }, ExternalController.prototype, 'run');
+            Reflect.defineMetadata(GUARDS_METADATA_KEY, [DenyGuard], ExternalController);
+
+            const instance = new ExternalController();
+            createWeaver().weave(instance, ExternalController);
+
+            expect(instance.run()).toBeUndefined();
+            expect(instance.helper()).toBe('helped');
+
+            Reflect.deleteMetadata(GUARDS_METADATA_KEY, ExternalController);
+        });
+    });
+
+    it('still protects every method of a non-controller class', () => {
+        class GuardedPlainService {
+            public anything(): string {
+                return 'ran';
+            }
+        }
+
+        Reflect.defineMetadata(GUARDS_METADATA_KEY, [DenyGuard], GuardedPlainService);
+
+        const instance = new GuardedPlainService();
+        createWeaver().weave(instance, GuardedPlainService);
+
+        expect(instance.anything()).toBeUndefined();
+
+        Reflect.deleteMetadata(GUARDS_METADATA_KEY, GuardedPlainService);
+    });
+
+    it('gives guards a synthetic context with no player on a non-dispatcher call', () => {
+        let seen: ExecutionContext | undefined;
+
+        class RecordingGuard implements Guard {
+            public canActivate(context: ExecutionContext): boolean {
+                seen = context;
+                return true;
+            }
+        }
+
+        container.register(RecordingGuard, new RecordingGuard());
+        Reflect.defineMetadata(GUARDS_METADATA_KEY, [RecordingGuard], GuardedService);
+
+        const instance = new GuardedService();
+        createWeaver().weave(instance, GuardedService);
+        instance.run();
+
+        expect(seen?.synthetic).toBe(true);
+        expect(seen?.getPlayer()).toBeUndefined();
+        expect(seen?.player).toBeUndefined();
+
+        Reflect.deleteMetadata(GUARDS_METADATA_KEY, GuardedService);
+    });
+
+    it('settles a denied call as a promise once the method is observed returning one', async () => {
+        let allow = true;
+
+        class ToggleGuard implements Guard {
+            public canActivate(): boolean {
+                return allow;
+            }
+        }
+
+        // Deliberately not declared `async`, so the weaver cannot tell up front.
+        class LazyAsyncService {
+            public load(): Promise<string> {
+                return Promise.resolve('loaded');
+            }
+        }
+
+        container.register(ToggleGuard, new ToggleGuard());
+        Reflect.defineMetadata(GUARDS_METADATA_KEY, [ToggleGuard], LazyAsyncService);
+
+        const instance = new LazyAsyncService();
+        createWeaver().weave(instance, LazyAsyncService);
+
+        // First call is allowed, so the weaver sees a thenable come back.
+        await expect(instance.load()).resolves.toBe('loaded');
+
+        allow = false;
+        const denied = instance.load() as unknown;
+
+        expect(isThenable(denied)).toBe(true);
+        await expect(denied as Promise<unknown>).resolves.toBeUndefined();
+
+        Reflect.deleteMetadata(GUARDS_METADATA_KEY, LazyAsyncService);
+    });
+
+    it('still returns undefined when a promise-returning method is denied before it ever ran', () => {
+        class NeverRunService {
+            public load(): Promise<string> {
+                return Promise.resolve('loaded');
+            }
+        }
+
+        Reflect.defineMetadata(GUARDS_METADATA_KEY, [DenyGuard], NeverRunService);
+
+        const instance = new NeverRunService();
+        createWeaver().weave(instance, NeverRunService);
+
+        // Documented limitation: nothing has taught the weaver yet.
+        expect(instance.load() as unknown).toBeUndefined();
+
+        Reflect.deleteMetadata(GUARDS_METADATA_KEY, NeverRunService);
+    });
+
     it('never advises an aspect itself', () => {
         const instance = new TracingAspect();
         createWeaver([TracingAspect]).weave(instance, TracingAspect);
@@ -356,6 +639,204 @@ describe('AspectWeaver', () => {
         );
 
         expect(seen?.name).toBe('some:event');
+    });
+
+    it('settles a denied async method as a promise rather than undefined', async () => {
+        Reflect.defineMetadata(GUARDS_METADATA_KEY, [DenyGuard], GuardedAsyncService);
+
+        const instance = new GuardedAsyncService();
+        createWeaver().weave(instance, GuardedAsyncService);
+
+        // Chained rather than awaited: `.then` on a bare undefined would throw.
+        await expect(instance.run().then((value) => value)).resolves.toBeUndefined();
+
+        Reflect.deleteMetadata(GUARDS_METADATA_KEY, GuardedAsyncService);
+    });
+
+    it('reports around advice that discards the promise returned by proceed', () => {
+        const instance = new AsyncService();
+        createWeaver([PromiseDroppingAspect]).weave(instance, AsyncService);
+
+        expect(instance.load('a') as unknown).toBe('dropped');
+        expect(logged.join(' ')).toContain('discarded the promise returned by proceed()');
+    });
+
+    it('reports the rejection of a promise that around advice discarded', async () => {
+        const instance = new RejectingService();
+        createWeaver([PromiseDroppingAspect]).weave(instance, RejectingService);
+
+        expect(instance.load() as unknown).toBe('dropped');
+
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(logged.join(' ')).toContain('async boom');
+    });
+
+    it('keeps a sync method sync when async advice is detached', () => {
+        const instance = new SyncService();
+        createWeaver([DetachedAuditAspect]).weave(instance, SyncService);
+
+        expect(instance.double(2)).toBe(4);
+        expect(logged).toEqual([]);
+    });
+
+    it('reports a detached advice rejection without disturbing the call', async () => {
+        const instance = new SyncService();
+        createWeaver([DetachedFailingAspect]).weave(instance, SyncService);
+
+        expect(instance.double(3)).toBe(6);
+
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(logged.join(' ')).toContain('detached exploded');
+    });
+
+    it('warns when async advice is woven into a synchronous method', () => {
+        const instance = new SyncService();
+        createWeaver([AsyncTracingAspect]).weave(instance, SyncService);
+
+        expect(logged.join(' ')).toContain('is synchronous, but async advice');
+        expect(logged.join(' ')).toContain('AsyncTracingAspect.before');
+    });
+
+    it('does not warn when async advice is woven into an async method', () => {
+        const instance = new AsyncService();
+        createWeaver([DoublingAspect]).weave(instance, AsyncService);
+
+        expect(logged).toEqual([]);
+    });
+
+    it('rejects detached around advice at declaration time', () => {
+        expect(() => {
+            @Aspect()
+            class BadDetachedAspect {
+                @Around({ classes: 'SyncService' }, { detached: true })
+                public around(joinPoint: JoinPoint): unknown {
+                    return joinPoint.proceed();
+                }
+            }
+
+            return BadDetachedAspect;
+        }).toThrow('cannot be detached');
+    });
+
+    it('gives metadata-selected advice the marker and the unwoven signature', () => {
+        const KEY = 'spec:audit';
+        let marker: unknown;
+        let source = '';
+
+        class MarkedService {
+            @SetMetadata(KEY, { action: 'spawn' })
+            public run(alpha: number, beta: string): string {
+                return `${alpha}:${beta}`;
+            }
+        }
+
+        @Aspect()
+        class MarkerAspect {
+            @Around({ metadata: KEY })
+            public around(joinPoint: JoinPoint): unknown {
+                marker = Reflect.getMetadata(KEY, joinPoint.targetClass.prototype, joinPoint.methodName);
+                source = String((joinPoint.targetClass.prototype as Record<string, unknown>)[joinPoint.methodName]);
+
+                return joinPoint.proceed();
+            }
+        }
+
+        const instance = new MarkedService();
+        createWeaver([MarkerAspect]).weave(instance, MarkedService);
+
+        expect(instance.run(1, 'a')).toBe('1:a');
+        expect(marker).toEqual({ action: 'spawn' });
+        // The weaver replaces the method on the instance, so the prototype still
+        // carries the real signature for parameter-name recovery.
+        expect(source).toContain('alpha');
+        expect(source).toContain('beta');
+    });
+
+    it('shares state between advice applied to the same call', () => {
+        @Aspect()
+        class StatefulAspect {
+            @Before({ classes: 'SyncService', methods: 'double' })
+            public before(joinPoint: JoinPoint): void {
+                joinPoint.state['seen'] = joinPoint.args[0];
+            }
+
+            @AfterReturning({ classes: 'SyncService', methods: 'double' })
+            public after(joinPoint: JoinPoint): void {
+                trace.push(`state:${String(joinPoint.state['seen'])}`);
+            }
+        }
+
+        const instance = new SyncService();
+        createWeaver([StatefulAspect]).weave(instance, SyncService);
+
+        instance.double(7);
+
+        expect(trace).toEqual(['state:7']);
+    });
+
+    it('gives two concurrent calls their own state', async () => {
+        class SlowService {
+            public async work(id: number): Promise<number> {
+                await new Promise((resolve) => setTimeout(resolve, id === 1 ? 20 : 1));
+
+                return id;
+            }
+        }
+
+        @Aspect()
+        class ConcurrentAspect {
+            @Before({ classes: 'SlowService' })
+            public before(joinPoint: JoinPoint): void {
+                joinPoint.state['id'] = joinPoint.args[0];
+            }
+
+            @AfterReturning({ classes: 'SlowService' })
+            public after(joinPoint: JoinPoint): void {
+                trace.push(`done:${String(joinPoint.state['id'])}`);
+            }
+        }
+
+        const instance = new SlowService();
+        createWeaver([ConcurrentAspect]).weave(instance, SlowService);
+
+        await Promise.all([instance.work(1), instance.work(2)]);
+
+        // Interleaved on purpose: a field on the aspect would report the same
+        // id twice, per-invocation state reports each call's own.
+        expect(trace).toEqual(['done:2', 'done:1']);
+    });
+
+    it('keeps a sync method sync while detached async advice writes later', async () => {
+        @Aspect()
+        class DetachedPairAspect {
+            @Before({ classes: 'SyncService', methods: 'double' }, { detached: true })
+            public capture(joinPoint: JoinPoint): void {
+                joinPoint.state['input'] = joinPoint.args[0];
+            }
+
+            @AfterReturning({ classes: 'SyncService', methods: 'double' }, { detached: true })
+            public async write(joinPoint: JoinPoint, result: unknown): Promise<void> {
+                await Promise.resolve();
+                trace.push(`wrote:${String(joinPoint.state['input'])}:${String(result)}`);
+            }
+        }
+
+        const instance = new SyncService();
+        createWeaver([DetachedPairAspect]).weave(instance, SyncService);
+
+        expect(instance.double(4)).toBe(8);
+        expect(trace).toEqual([]);
+        expect(logged).toEqual([]);
+
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(trace).toEqual(['wrote:4:8']);
     });
 
     it('rejects proceed() from advice that is not around advice', () => {

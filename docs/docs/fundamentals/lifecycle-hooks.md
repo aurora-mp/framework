@@ -44,6 +44,7 @@ createRageApplication / createFiveMApplication
         │
         ▼
    ── onAppShutdown  ────────  hooks run here
+   ── player detach  ────────  every connected player's components get onDetach
 ```
 
 ## Implementing a hook
@@ -81,6 +82,17 @@ Both run once at boot. The difference is what's already wired when your hook fir
 Rule of thumb: if you're about to *emit*, use `onAppStarted`. If you're about to *load*, use `onAppInit`.
 
 ## Shutdown and the `signal` argument
+
+:::warning Shutdown work is best-effort on FiveM
+
+`app.close()` runs from inside an `onResourceStop` handler, and FiveM destroys the
+resource's runtime as soon as that handler returns. Anything after the first real
+`await` — a database write, a socket round trip — may never resume. Aurora detaches
+every player on close so `onDetach` at least gets issued (all players in parallel,
+not one at a time), but do not treat resource stop as a reliable place to flush
+state. Persist on `playerDropped` and on a periodic flush instead.
+
+:::
 
 `onAppShutdown(signal?)` receives whatever string the caller passed to `app.close(signal?)`. On the FiveM driver the framework closes the app automatically when the resource stops, forwarding the string `'onResourceStop'`.
 

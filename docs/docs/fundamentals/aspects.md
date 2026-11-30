@@ -138,9 +138,36 @@ Every advice method receives a `JoinPoint` describing the call:
 | `joinPoint.methodName`   | The method being called.                                                       |
 | `joinPoint.args`         | The current arguments, reflecting any replacement made by an outer `proceed()`.|
 | `joinPoint.context`      | The [`ExecutionContext`](./guards), when the call came from a dispatcher.      |
+| `joinPoint.state`        | Scratch object shared by every advice on this one call. See below.             |
 | `joinPoint.proceed()`    | Continues the chain. `@Around` and interceptors only.                          |
 
 `joinPoint.context` is present only when the call arrived through an event, RPC or keybind dispatcher. A plain service-to-service call has no context, so check before using it.
+
+### Passing state between advice
+
+`joinPoint.state` is a plain object shared by every piece of advice applied to
+one call, and by nothing else. It is what lets `@Before` hand something to an
+`@After*` kind:
+
+```ts
+@Before({ metadata: AUDIT_KEY }, { detached: true })
+public capture(joinPoint: JoinPoint): void {
+    joinPoint.state['audit'] = { startedAt: Date.now(), args: snapshot(joinPoint.args) };
+}
+
+@AfterReturning({ metadata: AUDIT_KEY }, { detached: true })
+public async write(joinPoint: JoinPoint): Promise<void> {
+    await this.logs.record(buildEntry(joinPoint.state['audit']));
+}
+```
+
+A field on the aspect cannot do this. Aspects are singletons, so two concurrent
+calls to the same async method would overwrite each other's start time. Each
+call gets its own `state` object, so they stay separate.
+
+The object is created on first access, so advice that never touches it costs
+nothing. Access keys with brackets rather than dots: `state` is an index
+signature, and `noPropertyAccessFromIndexSignature` rejects `state.audit`.
 
 ## Interceptors
 
@@ -215,6 +242,137 @@ public trace(joinPoint: JoinPoint): void {}
 // Makes distanceTo() return a Promise
 @Before({ classes: 'GeometryService' })
 public async trace(joinPoint: JoinPoint): Promise<void> {}
+```
+
+### Around advice owns the return value, including the promise
+
+Whatever `@Around` advice returns becomes the result of the call, so advice that
+proceeds and then returns something else detaches the caller from the real
+result:
+
+```ts
+@Around({ classes: 'AccountService' })
+public measure(joinPoint: JoinPoint): unknown {
+    joinPoint.proceed();   // the promise goes nowhere
+
+    // the caller awaits this instead of the method's result
+}
+```
+
+Always `return joinPoint.proceed()`, or `await` it inside async advice and
+return the value. Aurora reports this case through the advice error handler
+(`around advice discarded the promise returned by proceed()`) and attaches a
+handler to the orphaned promise so a rejection is logged instead of going
+unhandled, but it cannot hand the caller back a result the advice threw away.
+
+Skipping `proceed()` entirely stays legal: that is how an interceptor serves a
+cached value or short-circuits a call.
+
+### Detached advice: async that cannot touch the call
+
+Observational advice usually wants to do I/O (write an audit row, push to a
+queue) without the advised method waiting for it. Pass `{ detached: true }` as
+the second argument to any advice decorator except `@Around`:
+
+```ts
+@Aspect()
+@Injectable()
+export class AuditAspect {
+    constructor(private readonly logs: LogService) {}
+
+    @AfterReturning({ metadata: AUDIT_KEY }, { detached: true })
+    public async audit(joinPoint: JoinPoint, result: unknown): Promise<void> {
+        await this.logs.record(buildEntry(joinPoint, result));
+    }
+}
+```
+
+Detached advice **cannot affect the call it observes**. The chain fires it and
+moves on: the promise it returns is never awaited, so a synchronous method stays
+synchronous, and an error it throws or rejects with is reported through the
+advice error handler instead of reaching the caller.
+
+That is what makes `async` safe here. Without `detached`, the advice above would
+turn every method it matched into a promise-returning one.
+
+`@Around` cannot be detached, and the decorator throws if you try. Around advice
+exists to decide the result of the call, so the chain has to wait for it.
+
+### Aurora warns when async advice meets a sync method
+
+At weave time, advice that is `async` and not detached, woven into a method that
+is not `async`, produces a warning naming both:
+
+```
+[AspectWeaver] HealthService.applyDamage is synchronous, but async advice
+(AuditAspect.audit) is woven into it, so every caller now receives a promise.
+Make the advice synchronous, or declare it with { detached: true } if it only observes.
+```
+
+This is worth taking seriously. The failure it describes is silent: a method
+declared `boolean` that now returns a promise is still truthy, so
+`if (health.applyDamage(...))` becomes permanently true with no error anywhere.
+TypeScript will not catch it either, because weaving changes the runtime value,
+not the declared type.
+
+Interceptors are not checked, since they are resolved on first call rather than
+at weave time.
+
+### Async advice removes a synchronous throw from the caller
+
+The same rule has a sharp edge worth stating on its own. If a method throws
+synchronously and an `@AfterThrowing` or `@After` advice on it is `async`, the
+chain has to wait for that advice before it can rethrow. The call therefore
+returns a **rejected promise** instead of throwing, and a synchronous
+`try/catch` around it never fires:
+
+```ts
+// Synchronous caller, synchronous throw, async advice
+@AfterThrowing({ classes: 'VehicleService' })
+public async audit(joinPoint: JoinPoint, error: unknown): Promise<void> {}
+
+try {
+    vehicles.spawn();   // throws synchronously when unadvised
+} catch {
+    // never reached once the advice above is async
+}
+```
+
+Keep observational advice synchronous on any method a synchronous caller relies
+on, make the caller `await`, or mark the advice `{ detached: true }` so the
+chain never waits for it and the synchronous throw survives.
+
+### Advice does not recurse into itself
+
+A woven method called from inside an advice body runs **unadvised**. Without
+that rule the `TimingAspect` above would re-enter its own advice the moment it
+touched the logger, and recurse until the stack overflowed. The suppression
+covers the synchronous part of an advice body; once your advice awaits, later
+calls are advised normally.
+
+Framework infrastructure is never woven at all: the logger, the platform driver
+and the config service are excluded, so `{ classes: '*' }` cannot reach them.
+
+### Guards do not run on lifecycle hooks
+
+`onAppInit`, `onAppStarted`, `onAppShutdown`, `onAttach` and `onDetach` are
+called directly by the framework, never through a dispatcher. Guards are not
+woven onto them, because a class-level guard would otherwise deny every hook on
+the class. Aspects still apply to them.
+
+### Guards on internal calls see no player
+
+When a guarded method is reached as an ordinary service-to-service call rather
+than through a dispatcher, the `ExecutionContext` is marked `synthetic: true`
+and carries no `player`, `payload` or `source`. Those values would have come
+from the caller's arguments, which no transport validated. Check the flag if a
+guard needs to behave differently there:
+
+```ts
+public canActivate(context: ExecutionContext): boolean {
+    if (context.synthetic) return false;   // fail closed off-transport
+    ...
+}
 ```
 
 ## Aspects and guards together

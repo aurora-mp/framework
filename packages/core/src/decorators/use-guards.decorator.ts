@@ -5,8 +5,15 @@ import { Guard } from '../interfaces';
 /**
  * Decorator that attaches one or more Guard classes to a class or to a specific method.
  *
- * When applied at the class level, all methods of the class will be protected
- * by the specified guards. When applied to a method, only that method will be protected.
+ * When applied at the class level, every method of the class is protected. The
+ * one exception is a `@Controller()`: there, class-level guards cover only the
+ * methods a dispatcher can reach (`@On*`, `@Rpc*`, `@Keybind`), not the private
+ * helpers a handler calls on itself. Such a call carries no transport context,
+ * so a guard would be asked to authorize a caller it cannot see. Method-level
+ * guards always apply, wherever they are declared.
+ *
+ * Decorators defined outside core must call `registerHandlerMetadataKey()` so
+ * their methods are recognised as dispatcher-reachable.
  *
  * @param guards - One or more guard constructors implementing the Guard interface.
  * @returns A decorator usable on classes and methods.

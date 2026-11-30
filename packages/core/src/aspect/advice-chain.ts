@@ -16,6 +16,11 @@ export interface Invocation {
     args: unknown[];
     readonly context?: ExecutionContext;
     readonly guardsChecked: boolean;
+
+    /**
+     * Backing store for {@link JoinPoint.state}, created on first access.
+     */
+    state?: Record<string, unknown>;
 }
 
 /**
@@ -41,6 +46,19 @@ export interface AdviceLink {
     readonly label: string;
 
     /**
+     * Whether the chain should fire this advice and move on without waiting for
+     * it or letting it fail the call. Never set on `@Around`.
+     */
+    readonly detached?: boolean;
+
+    /**
+     * Whether the advice method was declared `async`, used to warn when it
+     * would silently lift a synchronous target into a promise. Unknown for
+     * interceptors, which are resolved lazily on first call.
+     */
+    readonly isAsync?: boolean;
+
+    /**
      * @param joinPoint The call being advised.
      * @param extra The returned value for `AFTER_RETURNING`, the error for
      *              `AFTER_THROWING`, unused otherwise.
@@ -56,6 +74,36 @@ export interface AdviceLink {
  */
 export type AdviceErrorHandler = (link: AdviceLink, error: unknown) => void;
 
+let adviceDepth = 0;
+
+/**
+ * Whether the current synchronous call stack is already inside an advice body.
+ *
+ * A woven method reached from inside advice runs unadvised. Without this an
+ * aspect that touches one of its own dependencies — the logger, in the shape
+ * the docs recommend — re-enters its own advice and recurses until the stack
+ * overflows.
+ *
+ * Only the synchronous portion of an advice body is covered: once the advice
+ * awaits, later calls are advised normally, because suppressing them would mean
+ * silently dropping advice from unrelated interleaved work.
+ *
+ * @public
+ */
+export function isExecutingAdvice(): boolean {
+    return adviceDepth > 0;
+}
+
+function invokeAdvice(link: AdviceLink, joinPoint: JoinPoint, extra?: unknown): unknown {
+    adviceDepth++;
+
+    try {
+        return link.invoke(joinPoint, extra);
+    } finally {
+        adviceDepth--;
+    }
+}
+
 function denyProceed(): never {
     throw new Error('[Aurora] proceed() is only available to @Around advice and interceptors.');
 }
@@ -70,22 +118,47 @@ function createJoinPoint(invocation: Invocation, proceed: (...args: unknown[]) =
             return invocation.args;
         },
         ...(invocation.context ? { context: invocation.context } : {}),
+        get state(): Record<string, unknown> {
+            invocation.state ??= {};
+
+            return invocation.state;
+        },
         proceed,
     };
 }
 
 function observe(link: AdviceLink, invocation: Invocation, extra: unknown, onAdviceError: AdviceErrorHandler): unknown {
     try {
-        return link.invoke(createJoinPoint(invocation, denyProceed), extra);
+        return invokeAdvice(link, createJoinPoint(invocation, denyProceed), extra);
     } catch (error) {
         onAdviceError(link, error);
         return undefined;
     }
 }
 
-function wrapBefore(link: AdviceLink, next: AdviceStage): AdviceStage {
+/**
+ * Drains a detached advice's promise so a rejection is reported instead of
+ * going unhandled, without the caller ever waiting on it.
+ */
+function settleDetached(link: AdviceLink, outcome: unknown, onAdviceError: AdviceErrorHandler): void {
+    if (!isPromiseLike(outcome)) {
+        return;
+    }
+
+    void Promise.resolve(outcome).catch((error: unknown) => onAdviceError(link, error));
+}
+
+function wrapBefore(link: AdviceLink, next: AdviceStage, onAdviceError: AdviceErrorHandler): AdviceStage {
+    if (link.detached) {
+        return (invocation) => {
+            settleDetached(link, observe(link, invocation, undefined, onAdviceError), onAdviceError);
+
+            return next(invocation);
+        };
+    }
+
     return (invocation) => {
-        const outcome = link.invoke(createJoinPoint(invocation, denyProceed));
+        const outcome = invokeAdvice(link, createJoinPoint(invocation, denyProceed));
 
         if (isPromiseLike(outcome)) {
             return outcome.then(() => next(invocation));
@@ -95,17 +168,33 @@ function wrapBefore(link: AdviceLink, next: AdviceStage): AdviceStage {
     };
 }
 
-function wrapAround(link: AdviceLink, next: AdviceStage): AdviceStage {
+function wrapAround(link: AdviceLink, next: AdviceStage, onAdviceError: AdviceErrorHandler): AdviceStage {
     return (invocation) => {
+        let proceeded: unknown;
+
         const joinPoint = createJoinPoint(invocation, (...args: unknown[]) => {
             if (args.length) {
                 invocation.args = args;
             }
 
-            return next(invocation);
+            proceeded = next(invocation);
+
+            return proceeded;
         });
 
-        return link.invoke(joinPoint);
+        const outcome = invokeAdvice(link, joinPoint);
+
+        // Proceeding and then returning something else detaches the call from
+        // its result: the caller sees a non-promise and the rejection surfaces
+        // as unhandled. Skipping proceed() altogether stays legal, and around
+        // advice still owns the return value, so this only reports.
+        if (isPromiseLike(proceeded) && !isPromiseLike(outcome)) {
+            onAdviceError(link, new Error('around advice discarded the promise returned by proceed()'));
+
+            void Promise.resolve(proceeded).catch((error: unknown) => onAdviceError(link, error));
+        }
+
+        return outcome;
     };
 }
 
@@ -116,6 +205,12 @@ function settleAfterReturning(
     onAdviceError: AdviceErrorHandler,
 ): unknown {
     const outcome = observe(link, invocation, value, onAdviceError);
+
+    if (link.detached) {
+        settleDetached(link, outcome, onAdviceError);
+
+        return value;
+    }
 
     if (isPromiseLike(outcome)) {
         return outcome.then(
@@ -149,6 +244,12 @@ function settleAfterThrowing(
     onAdviceError: AdviceErrorHandler,
 ): unknown {
     const outcome = observe(link, invocation, error, onAdviceError);
+
+    if (link.detached) {
+        settleDetached(link, outcome, onAdviceError);
+
+        throw error;
+    }
 
     if (isPromiseLike(outcome)) {
         return outcome.then(
@@ -191,6 +292,12 @@ function settleAfter(
 ): unknown {
     const outcome = observe(link, invocation, undefined, onAdviceError);
 
+    if (link.detached) {
+        settleDetached(link, outcome, onAdviceError);
+
+        return settle();
+    }
+
     if (isPromiseLike(outcome)) {
         return outcome.then(settle, (error: unknown) => {
             onAdviceError(link, error);
@@ -228,10 +335,10 @@ function wrapAfter(link: AdviceLink, next: AdviceStage, onAdviceError: AdviceErr
 function wrapLink(link: AdviceLink, next: AdviceStage, onAdviceError: AdviceErrorHandler): AdviceStage {
     switch (link.type) {
         case AdviceType.BEFORE:
-            return wrapBefore(link, next);
+            return wrapBefore(link, next, onAdviceError);
 
         case AdviceType.AROUND:
-            return wrapAround(link, next);
+            return wrapAround(link, next, onAdviceError);
 
         case AdviceType.AFTER_RETURNING:
             return wrapAfterReturning(link, next, onAdviceError);

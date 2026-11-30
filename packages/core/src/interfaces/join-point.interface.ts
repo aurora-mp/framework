@@ -42,6 +42,18 @@ export interface JoinPoint {
     readonly context?: ExecutionContext;
 
     /**
+     * Scratch space shared by every piece of advice applied to this one call,
+     * and by nothing else. Use it to hand a value from `@Before` to an
+     * `@After*` kind, such as a start time or a snapshot of the arguments taken
+     * before the method could mutate them.
+     *
+     * Created on first access, so advice that never touches it costs nothing.
+     * Two concurrent calls to the same method get two separate objects, so it
+     * is safe under reentrancy where an aspect field would not be.
+     */
+    readonly state: Record<string, unknown>;
+
+    /**
      * Continues the chain and ultimately invokes the target method.
      *
      * Available to around advice and interceptors only; the other advice kinds

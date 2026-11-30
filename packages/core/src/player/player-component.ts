@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import { Injectable } from '../decorators/injectable.decorator';
-import { INJECTABLE_METADATA_KEY } from '../constants';
+import { INJECTABLE_METADATA_KEY, INJECTABLE_SCOPE_OPTIONS } from '../constants';
 import { Scope } from '../enums';
 import type { Type } from '../types';
 import type { PlayerEntity } from './player';
@@ -67,8 +67,20 @@ export interface IPlayerComponent {
 export function PlayerComponent(): ClassDecorator {
     return (target) => {
         Reflect.defineMetadata(PLAYER_COMPONENT_METADATA_KEY, true, target);
+
         if (!Reflect.hasOwnMetadata(INJECTABLE_METADATA_KEY, target)) {
             Injectable({ scope: Scope.TRANSIENT })(target);
+            return;
+        }
+
+        // An @Injectable() applied below this decorator has already run and
+        // fixed the scope. A singleton component would be one object shared by
+        // every player, which is silent, catastrophic, and easy to do by accident.
+        const scope = Reflect.getOwnMetadata(INJECTABLE_SCOPE_OPTIONS, target) as Scope | undefined;
+        if (scope !== undefined && scope !== Scope.TRANSIENT) {
+            throw new Error(
+                `[Aurora] ${(target as unknown as Type).name} is a @PlayerComponent but declares Scope.${scope}. Player components must be transient, or every player would share one instance. Remove the @Injectable() scope and let @PlayerComponent() set it.`,
+            );
         }
     };
 }

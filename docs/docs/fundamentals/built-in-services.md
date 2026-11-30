@@ -102,7 +102,22 @@ export class WelcomeController {
 }
 ```
 
-`EventService`, `RpcService`, `WebviewService` and `ConfigService` are classes, so you can also inject them by type without `@Inject` if you want. The token form is recommended when the type is an interface (`ILogger`, `IConfigService`, `IPlatformDriver`) since interfaces don't survive at runtime.
+Always inject the built-in services **by token**. They are registered as
+`{ provide: EVENT_SERVICE, useClass: EventService }`, so the class itself is not
+a resolvable token: asking for `EventService` by type throws
+`Cannot resolve dependency for token "EventService"` at bootstrap.
+
+```ts
+// correct
+constructor(@Inject(EVENT_SERVICE) private readonly events: EventService) {}
+
+// throws at bootstrap
+constructor(private readonly events: EventService) {}
+```
+
+The token form is required for the interface-typed services (`ILogger`,
+`IConfigService`, `IPlatformDriver`) anyway, since interfaces do not survive at
+runtime. Your own providers registered as a bare class *are* injectable by type.
 
 ## Swapping an implementation
 

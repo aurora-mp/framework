@@ -1,4 +1,5 @@
 import { RpcError } from '../errors/rpc-error';
+import { formatError } from '../utils/format-error';
 import { RpcErrorCode } from './rpc-codes';
 
 /**
@@ -73,31 +74,6 @@ export interface RpcInvocation<T> {
 }
 
 const DEFAULT_TIMEOUT_MS = 10_000;
-/**
- * Reconstructs an {@link RpcError} from a wire error, tolerating malformed and
- * legacy (bare string) payloads.
- *
- * Every driver needs this on its inbound response path, so it lives here rather
- * than being reimplemented per platform.
- *
- * @param error The `error` field as it arrived from the peer.
- * @param fallbackMessage Message to use when the payload carries none.
- * @public
- */
-export function toRpcError(error: unknown, fallbackMessage: string): RpcError {
-    if (error && typeof error === 'object' && typeof (error as Partial<RpcWireError>).message === 'string') {
-        const wire = error as Partial<RpcWireError>;
-
-        return new RpcError(wire.message as string, typeof wire.code === 'string' ? wire.code : RpcErrorCode.UNKNOWN);
-    }
-
-    if (typeof error === 'string') {
-        return new RpcError(error, RpcErrorCode.UNKNOWN);
-    }
-
-    return new RpcError(fallbackMessage, RpcErrorCode.UNKNOWN);
-}
-
 const DEFAULT_GENERIC_ERROR = 'Internal server error';
 
 interface PendingRpc {
@@ -253,7 +229,15 @@ export class RpcFacade {
     }
 
     private reportError(error: unknown, context: RpcErrorContext): void {
-        if (!this.onError) return;
+        if (!this.onError) {
+            // Without a hook these used to vanish entirely: the caller gets the
+            // generic message and the server logs nothing at all.
+            console.error(
+                `[Aurora] RPC "${context.rpcName}"${context.player !== undefined ? ` from ${context.player}` : ''} failed: ${formatError(error)}`,
+            );
+            return;
+        }
+
         try {
             this.onError(error, context);
         } catch {

@@ -1,5 +1,5 @@
 import { AdviceType } from '../enums';
-import type { JoinPoint } from '../interfaces';
+import type { AdviceOptions, JoinPoint } from '../interfaces';
 import { Pointcut } from './pointcut.types';
 
 /**
@@ -51,4 +51,9 @@ export interface AdviceMetadata {
      * The pointcut selecting the methods this advice applies to.
      */
     pointcut: Pointcut;
+
+    /**
+     * Options the decorator was given alongside its pointcut.
+     */
+    options: AdviceOptions;
 }

@@ -75,6 +75,32 @@ export class AccountController {
 }
 ```
 
+On a `@Controller()`, class-level guards cover the **transport surface**: the
+methods a dispatcher can reach (`@On*`, `@Rpc*`, `@Keybind`). They deliberately
+do not cover private helpers the handler calls on itself:
+
+```ts
+@UseGuards(AuthGuard)
+@Controller()
+export class AccountController {
+    @OnClient('account:rename')
+    public onRename() {
+        this.applyRename();   // AuthGuard already ran for onRename
+    }
+
+    private applyRename() {}  // not guarded by the class-level AuthGuard
+}
+```
+
+An internal call like that carries no transport context, so the guard would be
+handed a synthetic context with no player and would deny work the handler was
+already authorized to do. Put a method-level `@UseGuards` on a helper if it
+genuinely needs its own check — those always apply.
+
+Everywhere other than a controller, a class-level guard still protects every
+method. If you write your own handler decorator outside the framework, call
+`registerHandlerMetadataKey(YOUR_KEY)` so its methods count as dispatcher-reachable.
+
 ### Stacking
 
 You can combine the two. Class guards run first, then method guards. Order within a level matches declaration order.
@@ -122,7 +148,7 @@ export class RoleGuard implements Guard {
 
 ## Reading custom metadata
 
-For rules that vary per handler (`@Roles('admin')`, `@RateLimit(5)`), pair a custom decorator with a guard that reads the metadata off `context.getHandler()`.
+For rules that vary per handler (`@Roles('admin')`), pair a custom decorator with a guard that reads the metadata off `context.getHandler()`.
 
 ```ts title="src/auth/roles.decorator.ts"
 import { SetMetadata } from '@aurora-mp/core';
@@ -163,6 +189,13 @@ export class AdminController {
 }
 ```
 
+## Validating payloads
+
+Aurora does not validate payload shapes. `@Payload()` hands you whatever the
+client sent, typed as whatever you declared, and every client-to-server value is
+adversarial. A guard is a reasonable place to check it, since `context.payload`
+is available there and a denial short-circuits the handler.
+
 ## What happens on denial
 
 When a guard returns `false`:
@@ -170,6 +203,11 @@ When a guard returns `false`:
 - The controller method is **not** invoked.
 - Aurora emits a debug log: `Access denied by <GuardName> on <ControllerName>.<methodName>`.
 - The event returns nothing (the underlying driver just sees a silent handler).
+
+A denied method still settles the way the method it replaced would have. A
+synchronous method returns `undefined`; an `async` method returns a promise that
+resolves to `undefined`, so a caller that chains off the call rather than
+awaiting it keeps working.
 
 If you need to signal denial back to the caller (for example, to a webview making an RPC), throw from inside the guard or return an explicit response from a wrapper method.
 

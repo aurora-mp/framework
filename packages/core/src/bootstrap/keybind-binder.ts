@@ -1,9 +1,10 @@
 import { CONTROLLER_KEYBINDS_KEY } from '../constants';
-import { runWithInvocation } from '../aspect';
+import { runWithInvocation } from '../aspect/invocation-context';
 import type { ExecutionContext, ILogger, IPlatformDriver } from '../interfaces';
-import { KeybindMetadata, Type } from '../types';
+import { KeybindMetadata, Type, Unsubscribe } from '../types';
 import { formatError } from '../utils';
 import { ControllerFlowHandler } from './controller-flow.handler';
+import { collectHandlerMetadata } from './handler-metadata';
 
 /**
  * KeybindBinder registers decorated controller keybinds on the platform driver.
@@ -27,17 +28,23 @@ export class KeybindBinder {
      * Binds all decorated keybinds for a given set of modules/controllers.
      * @param controllers Array of [ControllerClass, controllerInstance]
      */
-    public bindControllerKeybinds(controllers: [Type, Record<string, unknown>][]): void {
+    public bindControllerKeybinds(controllers: [Type, Record<string, unknown>][]): Unsubscribe[] {
+        const unsubscribers: Unsubscribe[] = [];
         for (const [controllerType, controllerInstance] of controllers) {
-            const keybinds: KeybindMetadata[] = Reflect.getMetadata(CONTROLLER_KEYBINDS_KEY, controllerType) || [];
+            const keybinds: KeybindMetadata[] = collectHandlerMetadata<KeybindMetadata>(controllerType, CONTROLLER_KEYBINDS_KEY);
 
             for (const keybind of keybinds) {
-                this.register(controllerInstance, keybind);
+                const handle = this.register(controllerInstance, keybind);
+                if (typeof handle === 'function') {
+                    unsubscribers.push(handle);
+                }
             }
         }
+
+        return unsubscribers;
     }
 
-    private register(instance: Record<string, unknown>, keybind: KeybindMetadata): void {
+    private register(instance: Record<string, unknown>, keybind: KeybindMetadata): void | Unsubscribe {
         if (!this.platformDriver.registerKeybind) {
             this.logger.warn(`[Aurora] Driver ${this.platformDriver.constructor.name} does not support keybinds.`);
             return;
@@ -49,7 +56,7 @@ export class KeybindBinder {
         }
 
         try {
-            this.platformDriver.registerKeybind({
+            const handle = this.platformDriver.registerKeybind({
                 command: keybind.command,
                 description: keybind.description,
                 key: keybind.key,
@@ -58,6 +65,8 @@ export class KeybindBinder {
             });
 
             this.registered.add(keybind.command);
+
+            return handle;
         } catch (error) {
             this.logger.error(`[Aurora] Failed to register keybind "${keybind.command}": ${formatError(error)}`);
         }

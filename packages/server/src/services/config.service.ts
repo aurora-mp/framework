@@ -47,13 +47,17 @@ export class ConfigService implements IConfigService {
             return defaultValue;
         }
 
-        // Normalize boolean-like strings.
-        const lowercasedValue = value.toLowerCase();
-        if (lowercasedValue === 'true') {
-            return true as T;
-        }
-        if (lowercasedValue === 'false') {
-            return false as T;
+        // Normalize boolean-like strings, but only when a boolean was actually
+        // asked for. Coercing unconditionally turned a literal "true" into a
+        // boolean even where the caller declared a string.
+        if (typeof defaultValue === 'boolean' || defaultValue === undefined) {
+            const lowercasedValue = value.toLowerCase();
+            if (lowercasedValue === 'true') {
+                return true as T;
+            }
+            if (lowercasedValue === 'false') {
+                return false as T;
+            }
         }
 
         // If a defaultValue was provided, attempt to cast to its type.

@@ -6,7 +6,9 @@ import { Module, Controller, Injectable, Global, Inject, Aspect, Around } from '
 import { CONTROLLER_EVENTS_KEY, CONTROLLER_PARAMS_KEY } from '../constants';
 import { EventType, MethodParamType, Scope } from '../enums';
 import { IPlatformDriver, JoinPoint } from '../interfaces';
+import { PlayerRegistry } from '../player';
 
+import type { Type } from '../types';
 import { ApplicationFactory } from './application.factory';
 
 // Helpers for Parameter Decorators
@@ -419,12 +421,41 @@ describe('ApplicationFactory', () => {
             expect(mockPlatformDriver.on).toHaveBeenCalledTimes(1);
             expect(mockPlatformDriver.on).toHaveBeenCalledWith('playerConnect', expect.any(Function));
         });
+
+        it('adopts players already connected when start() is called', async () => {
+            @Module({})
+            class TestModule {}
+
+            mockPlatformDriver.onPlayerJoin = jest.fn();
+            mockPlatformDriver.getConnectedPlayers = jest.fn(() => [3, 7]);
+
+            const app = await ApplicationFactory.create(TestModule, mockPlatformDriver);
+            await app.start();
+
+            const registry = await app.get(PlayerRegistry);
+            expect(registry.list().map((player) => player.source)).toEqual([3, 7]);
+        });
     });
 
     // Suite 7: Event Parameter Injection
     describe('Event Parameter Injection', () => {
+        async function startWithPlayer(module: Type): Promise<{ dispatcher: jest.Mock; player: unknown }> {
+            mockPlatformDriver.onPlayerJoin = jest.fn();
+            mockPlatformDriver.getConnectedPlayers = jest.fn(() => [1]);
+            mockPlatformDriver.getInvocationSource = jest.fn(() => 1);
+
+            const app = await ApplicationFactory.create(module, mockPlatformDriver);
+            await app.start();
+
+            const registry = await app.get(PlayerRegistry);
+
+            return {
+                dispatcher: (mockPlatformDriver.onClient as jest.Mock).mock.calls[0][1],
+                player: registry.get(1),
+            };
+        }
+
         it('injects @Player decorated param (full object)', async () => {
-            const mockPlayer = { id: 1, name: 'Aurora' };
             const handlerSpy = jest.fn();
             @Controller()
             class TestController {
@@ -436,35 +467,30 @@ describe('ApplicationFactory', () => {
             @Module({ controllers: [TestController] })
             class TestModule {}
 
-            const app = await ApplicationFactory.create(TestModule, mockPlatformDriver);
-            await app.start();
-            const dispatcher = (mockPlatformDriver.onClient as jest.Mock).mock.calls[0][1];
-            await dispatcher(mockPlayer, 'unused');
-            expect(handlerSpy).toHaveBeenCalledWith(mockPlayer);
+            const { dispatcher, player } = await startWithPlayer(TestModule);
+            await dispatcher(1, 'unused');
+            expect(player).toBeDefined();
+            expect(handlerSpy).toHaveBeenCalledWith(player);
         });
 
         it('injects @Player("key") property', async () => {
-            const mockPlayer = { id: 1, name: 'Aurora' };
             const handlerSpy = jest.fn();
             @Controller()
             class TestController {
                 @OnClientMock('test:event')
-                onTest(@Player('name') playerName: string) {
-                    handlerSpy(playerName);
+                onTest(@Player('source') playerSource: number) {
+                    handlerSpy(playerSource);
                 }
             }
             @Module({ controllers: [TestController] })
             class TestModule {}
 
-            const app = await ApplicationFactory.create(TestModule, mockPlatformDriver);
-            await app.start();
-            const dispatcher = (mockPlatformDriver.onClient as jest.Mock).mock.calls[0][1];
-            await dispatcher(mockPlayer);
-            expect(handlerSpy).toHaveBeenCalledWith('Aurora');
+            const { dispatcher } = await startWithPlayer(TestModule);
+            await dispatcher(1);
+            expect(handlerSpy).toHaveBeenCalledWith(1);
         });
 
         it('injects multiple decorated parameters in the correct order', async () => {
-            const mockPlayer = { id: 2 };
             const mockPayload = { reason: 'testing', duration: 10 };
             const handlerSpy = jest.fn();
             @Controller()
@@ -481,11 +507,9 @@ describe('ApplicationFactory', () => {
             @Module({ controllers: [TestController] })
             class TestModule {}
 
-            const app = await ApplicationFactory.create(TestModule, mockPlatformDriver);
-            await app.start();
-            const dispatcher = (mockPlatformDriver.onClient as jest.Mock).mock.calls[0][1];
-            await dispatcher(mockPlayer, mockPayload);
-            expect(handlerSpy).toHaveBeenCalledWith('testing', mockPlayer, 10);
+            const { dispatcher, player } = await startWithPlayer(TestModule);
+            await dispatcher(1, mockPayload);
+            expect(handlerSpy).toHaveBeenCalledWith('testing', player, 10);
         });
     });
 
@@ -509,6 +533,82 @@ describe('ApplicationFactory', () => {
             const ctrl = await app.get(TestController);
             expect(ctrl.b).toBeInstanceOf(ServiceB);
             expect(ctrl.b.a).toBeInstanceOf(ServiceA);
+        });
+    });
+
+    describe('Cycle detection', () => {
+        it('detects a real constructor-injection cycle instead of overflowing the stack', async () => {
+            @Injectable()
+            class A {
+                constructor(public readonly b: any) {}
+            }
+            @Injectable()
+            class B {
+                constructor(public readonly a: A) {}
+            }
+            Reflect.defineMetadata('design:paramtypes', [B], A);
+            Reflect.defineMetadata('design:paramtypes', [A], B);
+
+            @Module({ providers: [A, B] })
+            class TestModule {}
+
+            await expect(ApplicationFactory.create(TestModule, mockPlatformDriver)).rejects.toThrow(
+                /Circular dependency detected/,
+            );
+        });
+
+        it('does not mistake a shared dependency for a cycle', async () => {
+            @Injectable()
+            class Shared {}
+            @Injectable()
+            class Left {
+                constructor(public readonly shared: Shared) {}
+            }
+            @Injectable()
+            class Right {
+                constructor(public readonly shared: Shared) {}
+            }
+            @Controller()
+            class DiamondController {
+                constructor(
+                    public readonly left: Left,
+                    public readonly right: Right,
+                ) {}
+            }
+
+            @Module({ providers: [Left, Right, Shared], controllers: [DiamondController] })
+            class TestModule {}
+
+            const app = await ApplicationFactory.create(TestModule, mockPlatformDriver);
+            const ctrl = await app.get(DiamondController);
+
+            expect(ctrl.left.shared).toBe(ctrl.right.shared);
+        });
+
+        it('does not mistake a useFactory diamond for a cycle', async () => {
+            const LEAF = Symbol('LEAF');
+            const LEFT = Symbol('LEFT');
+            const RIGHT = Symbol('RIGHT');
+            const ROOT = Symbol('ROOT');
+
+            @Module({
+                providers: [
+                    {
+                        provide: ROOT,
+                        useFactory: (l: unknown, r: unknown) => ({ l, r }),
+                        inject: [{ token: LEFT }, { token: RIGHT }],
+                    },
+                    { provide: LEFT, useFactory: (leaf: unknown) => ({ leaf }), inject: [{ token: LEAF }] },
+                    { provide: RIGHT, useFactory: (leaf: unknown) => ({ leaf }), inject: [{ token: LEAF }] },
+                    { provide: LEAF, useFactory: () => ({ id: 'leaf' }) },
+                ],
+            })
+            class TestModule {}
+
+            const app = await ApplicationFactory.create(TestModule, mockPlatformDriver);
+            const root = (await app.get<any>(ROOT)) as { l: { leaf: unknown }; r: { leaf: unknown } };
+
+            expect(root.l.leaf).toBe(root.r.leaf);
         });
     });
 

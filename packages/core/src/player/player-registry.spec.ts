@@ -81,6 +81,24 @@ describe('PlayerRegistry', () => {
         expect(player.get(ComponentB).sawPeer).toBe(true);
     });
 
+    it('exposes live values() and size alongside the list() snapshot', async () => {
+        const { registry, resetFactories } = makeRegistry();
+        resetFactories();
+        const first = await registry.create(10);
+        resetFactories();
+        const second = await registry.create(11);
+
+        expect(registry.size).toBe(2);
+        expect([...registry.values()]).toEqual([first, second]);
+
+        const snapshot = registry.list();
+        await registry.destroy(10);
+
+        expect(registry.size).toBe(1);
+        expect([...registry.values()]).toEqual([second]);
+        expect(snapshot).toEqual([first, second]);
+    });
+
     it('runs component onDetach and evicts on destroy()', async () => {
         const { registry, resetFactories } = makeRegistry();
         resetFactories();
@@ -131,4 +149,73 @@ describe('PlayerRegistry', () => {
         const { registry } = makeRegistry();
         await expect(registry.destroy(999)).resolves.toBeUndefined();
     });
+
+    it('serialises a drop that arrives while components are still attaching', async () => {
+        const order: string[] = [];
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+
+        @PlayerComponent()
+        class SlowComponent implements IPlayerComponent {
+            public async onAttach(): Promise<void> {
+                order.push('attach:start');
+                await gate;
+                order.push('attach:end');
+            }
+            public onDetach(): void {
+                order.push('detach');
+            }
+        }
+
+        const componentRegistry = new PlayerComponentRegistry();
+        componentRegistry.register(SlowComponent as never);
+
+        const registry = new PlayerRegistry();
+        registry.configure({
+            driver: fakeDriver(),
+            componentRegistry,
+            componentFactory: async () => new SlowComponent() as never,
+            extenderRegistry: undefined as never,
+            logger: { debug() {}, info() {}, warn() {}, error() {} },
+        } as never);
+
+        const creating = registry.create(1);
+        const destroying = registry.destroy(1);
+
+        release();
+        await Promise.all([creating, destroying]);
+
+        expect(order).toEqual(['attach:start', 'attach:end', 'detach']);
+        expect(registry.get(1)).toBeUndefined();
+    });
+
+    it('keeps the player usable when one component fails to attach', async () => {
+        @PlayerComponent()
+        class BrokenComponent implements IPlayerComponent {
+            public onAttach(): void {
+                throw new Error('nope');
+            }
+        }
+
+        const warnings: string[] = [];
+        const componentRegistry = new PlayerComponentRegistry();
+        componentRegistry.register(BrokenComponent as never);
+
+        const registry = new PlayerRegistry();
+        registry.configure({
+            driver: fakeDriver(),
+            componentRegistry,
+            componentFactory: async () => new BrokenComponent() as never,
+            extenderRegistry: undefined as never,
+            logger: { debug() {}, info() {}, warn: (m: string) => warnings.push(m), error() {} },
+        } as never);
+
+        const player = await registry.create(2);
+
+        expect(player.source).toBe(2);
+        expect(warnings.join(' ')).toContain('failed component(s)');
+    });
+
 });

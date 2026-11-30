@@ -4,6 +4,8 @@ import { ControllerFlowHandler } from './controller-flow.handler';
 import { Container } from '../di';
 import { createRpcDecorator } from '../decorators';
 import { RpcType } from '../enums';
+import { RpcErrorCode } from '../rpc/rpc-codes';
+import type { PlayerRegistry } from '../player/player-registry';
 import type { IPlatformDriver } from '../interfaces';
 import type { Type } from '../types';
 
@@ -13,7 +15,10 @@ const bind = (ctor: Ctor) => [ctor as Type, new ctor() as Record<string, unknown
 const OnClientRpc = (name: string) => createRpcDecorator(RpcType.ON_CLIENT, name);
 const OnServerRpc = (name: string) => createRpcDecorator(RpcType.ON_SERVER, name);
 
-function createMockDriver() {
+const entity = { source: 7 };
+const registry = { get: (source: number) => (source === 7 ? entity : undefined) } as unknown as PlayerRegistry;
+
+function createMockDriver(source: number | undefined = 7) {
     const onRpcServer = jest.fn();
     const onRpcClient = jest.fn();
     const driver: IPlatformDriver = {
@@ -21,13 +26,14 @@ function createMockDriver() {
         emit: jest.fn(),
         onRpcServer,
         onRpcClient,
+        getInvocationSource: () => source,
     };
     return { driver, onRpcServer, onRpcClient };
 }
 
 function createBinder(driver: IPlatformDriver) {
     const flowHandler = new ControllerFlowHandler(new Container());
-    return new RpcBinder(driver, flowHandler);
+    return new RpcBinder(driver, flowHandler, registry);
 }
 
 describe('RpcBinder', () => {
@@ -62,6 +68,38 @@ describe('RpcBinder', () => {
 
             const handler = onRpcServer.mock.calls[0]![1];
             await expect(handler()).resolves.toEqual({ data: 'test' });
+        });
+        it('hands the registered PlayerEntity to the first parameter', async () => {
+            class TestController {
+                @OnClientRpc('withPlayer')
+                public withPlayer(player: unknown, argument: string) {
+                    return { player, argument };
+                }
+            }
+
+            const { driver, onRpcServer } = createMockDriver(7);
+            createBinder(driver).bindControllerRpcs([bind(TestController)]);
+
+            const handler = onRpcServer.mock.calls[0]![1];
+            await expect(handler('x')).resolves.toEqual({ player: entity, argument: 'x' });
+        });
+
+        it('rejects a call from an unregistered source without invoking the method', async () => {
+            const spy = jest.fn();
+
+            class TestController {
+                @OnClientRpc('stranger')
+                public stranger() {
+                    spy();
+                }
+            }
+
+            const { driver, onRpcServer } = createMockDriver(99);
+            createBinder(driver).bindControllerRpcs([bind(TestController)]);
+
+            const handler = onRpcServer.mock.calls[0]![1];
+            await expect(handler()).rejects.toMatchObject({ code: RpcErrorCode.FORBIDDEN });
+            expect(spy).not.toHaveBeenCalled();
         });
     });
 

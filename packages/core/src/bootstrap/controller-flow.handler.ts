@@ -18,14 +18,22 @@ function leadingArgCount(handler: EventMetadata | RpcMetadata): number {
     return handler.type === EventType.ON_CLIENT || handler.type === RpcType.ON_CLIENT ? 1 : 0;
 }
 
-/** Some transports deliver an object payload pre-stringified. */
+/**
+ * Some transports deliver an object payload pre-stringified.
+ *
+ * Only an object survives the round trip. A bare scalar is returned untouched,
+ * because a client controls this string: parsing `"1337"` into a number or
+ * `"true"` into a boolean would hand handlers a type they never asked for.
+ */
 function coercePayload(value: unknown): unknown {
     if (typeof value !== 'string') {
         return value;
     }
 
     try {
-        return JSON.parse(value);
+        const parsed: unknown = JSON.parse(value);
+
+        return isRecord(parsed) ? parsed : value;
     } catch {
         return value;
     }
@@ -88,12 +96,21 @@ export class ControllerFlowHandler {
         const decoratedIndices = new Set(sorted.map((p) => p.index));
         const highestDecoratedIndex = sorted[sorted.length - 1]!.index;
 
-        const payloadArgs = context.args.slice(leadingArgCount(handler));
+        const leading = leadingArgCount(handler);
+        const payloadArgs = context.args.slice(leading);
 
         // @Payload()/@Param() both read the first payload argument, so it must
         // not also be handed to an undecorated parameter.
         const readsPayload = sorted.some((p) => p.type === MethodParamType.PAYLOAD || p.type === MethodParamType.PARAM);
-        const positional = readsPayload ? payloadArgs.slice(1) : payloadArgs;
+
+        // The prepended player stays in the positional pool unless @Player() or
+        // @Source() already delivers that identity, so `onFoo(player, @Payload() data)`
+        // still binds its undecorated first parameter.
+        const claimsPlayer = sorted.some(
+            (p) => p.type === MethodParamType.PLAYER || p.type === MethodParamType.SOURCE,
+        );
+        const leadingPool = claimsPlayer ? [] : context.args.slice(0, leading);
+        const positional = [...leadingPool, ...payloadArgs.slice(readsPayload ? 1 : 0)];
 
         const args: unknown[] = [];
         let next = 0;

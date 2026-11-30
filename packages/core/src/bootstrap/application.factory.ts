@@ -17,6 +17,7 @@ import {
     INJECT_PROPERTY_KEY,
     CONFIG_SERVICE,
     ASPECT_METADATA_KEY,
+    INJECTABLE_METADATA_KEY,
 } from '../constants';
 import { ModuleWrapper, Container } from '../di';
 import {
@@ -26,7 +27,7 @@ import {
     isPlayerComponent,
     type PlayerExtender,
 } from '../player';
-import { ModuleMetadata, Provider, Token, Type } from '../types';
+import { ModuleMetadata, Provider, Token, Type, Unsubscribe } from '../types';
 import { Scope } from '../enums';
 import { formatError, getProviderScope, getTokenName, normalizeProvider, tokenToString } from '../utils';
 import { AspectWeaver } from './aspect-weaver';
@@ -34,6 +35,13 @@ import { ControllerFlowHandler } from './controller-flow.handler';
 import { EventBinder } from './event-binder';
 import { KeybindBinder } from './keybind-binder';
 import { RpcBinder } from './rpc-binder';
+
+/**
+ * Providers the weaver must never touch. Advising the logger re-enters any
+ * aspect that logs, and the driver and config service are framework plumbing
+ * rather than user code.
+ */
+const UNWEAVABLE_TOKENS: ReadonlySet<Token> = new Set<Token>([LOGGER_SERVICE, PLATFORM_DRIVER, CONFIG_SERVICE]);
 
 /**
  * Bootstraps and manages the full Aurora application lifecycle:
@@ -63,6 +71,7 @@ export class ApplicationFactory {
     private readonly componentToModule = new Map<Type, ModuleWrapper>();
     private rootModuleWrapper?: ModuleWrapper;
     private lifecycleUnsubscribers: Array<() => void> = [];
+    private readonly bindingUnsubscribers: Unsubscribe[] = [];
 
     private logger: ILogger = console;
     private config?: IConfigService;
@@ -137,6 +146,7 @@ export class ApplicationFactory {
         this.logger.info('[Aurora] Starting application, binding events and rpcs.');
 
         this.wirePlayerLifecycle();
+        await this.adoptConnectedPlayers();
 
         this.bindControllerEvents();
         this.bindControllerRpcs();
@@ -149,7 +159,6 @@ export class ApplicationFactory {
         }
 
         await this.callLifecycle('onAppStarted');
-        this.registerShutdownListeners();
 
         this.logger.info('[Aurora] Application started, listening for events and rpcs.');
     }
@@ -172,11 +181,20 @@ export class ApplicationFactory {
             } catch {}
         }
 
-        // Before services go down, so component onDetach hooks can still reach
-        // the database they persist to.
-        await this.detachAllPlayers();
+        // Unbind every handler the binders registered, so a resource restart
+        // does not leave the previous generation of dispatchers listening.
+        for (const unsub of this.bindingUnsubscribers.splice(0)) {
+            try {
+                unsub();
+            } catch (error) {
+                this.logger.debug(`[Aurora] Failed to unbind a handler during close: ${formatError(error)}`);
+            }
+        }
 
         await this.callLifecycle('onAppShutdown', signal as unknown);
+
+        // After onAppShutdown, which still needs to see the connected players.
+        await this.detachAllPlayers();
 
         this.logger.info('[Aurora] Application closed');
     }
@@ -184,19 +202,34 @@ export class ApplicationFactory {
     /**
      * Detaches every connected player on shutdown so each component's
      * `onDetach` runs. Without this the hook only ever fires on a voluntary
-     * disconnect, and a resource stop or server restart silently discards
-     * whatever those hooks were meant to persist.
+     * disconnect, and a resource stop silently discards whatever those hooks
+     * were meant to persist.
+     *
+     * Issued in parallel rather than one player at a time: a host that stops
+     * the resource does not wait for this, so the goal is to start every hook
+     * before the runtime goes away rather than to finish them in order. Async
+     * work in `onDetach` is still best-effort on FiveM — persist on
+     * `playerDropped` if it has to be durable.
      */
     private async detachAllPlayers(): Promise<void> {
-        for (const player of this.playerRegistry.list()) {
-            try {
-                await this.playerRegistry.destroy(player.source);
-            } catch (error) {
-                this.logger.error(
-                    `[Aurora] Failed to detach player ${player.source} during shutdown: ${formatError(error)}`,
-                );
-            }
+        const players = this.playerRegistry.list();
+        if (!players.length) {
+            return;
         }
+
+        const results = await Promise.allSettled(
+            players.map((player) => this.playerRegistry.destroy(player.source)),
+        );
+
+        results.forEach((result, index) => {
+            if (result.status !== 'rejected') {
+                return;
+            }
+
+            this.logger.error(
+                `[Aurora] Failed to detach player ${players[index]!.source} during shutdown: ${formatError(result.reason)}`,
+            );
+        });
     }
 
     /**
@@ -216,15 +249,15 @@ export class ApplicationFactory {
      * Binds all controller events (decorated handlers) to the platform driver via EventBinder.
      */
     private bindControllerEvents(): void {
-        this.eventBinder.bindControllerEvents(this.collectControllers());
+        this.bindingUnsubscribers.push(...this.eventBinder.bindControllerEvents(this.collectControllers()));
     }
 
     private bindControllerRpcs(): void {
-        this.rpcBinder.bindControllerRpcs(this.collectControllers());
+        this.bindingUnsubscribers.push(...this.rpcBinder.bindControllerRpcs(this.collectControllers()));
     }
 
     private bindControllerKeybinds(): void {
-        this.keybindBinder.bindControllerKeybinds(this.collectControllers());
+        this.bindingUnsubscribers.push(...this.keybindBinder.bindControllerKeybinds(this.collectControllers()));
     }
 
     /**
@@ -276,7 +309,6 @@ export class ApplicationFactory {
         this.logger.info('[Aurora] Application initialized successfully.');
     }
 
-    private registerShutdownListeners(): void {}
 
     /**
      * Recursively scans all modules, handles imports/exports and registers global modules.
@@ -372,32 +404,78 @@ export class ApplicationFactory {
         ...args: unknown[]
     ): Promise<void> {
         const called = new Set<unknown>();
+        // Imported modules first, so a service is initialised before the module
+        // that consumes it. Shutdown unwinds in the opposite direction.
+        const order = this.orderModulesByDependency();
+        const wrappers = hook === 'onAppShutdown' ? [...order].reverse() : order;
 
-        for (const wrapper of this.moduleWrappers.values()) {
-            for (const ctrlType of wrapper.controllers) {
-                const instance = this.instanceContainer.resolve(ctrlType) as any;
+        for (const wrapper of wrappers) {
+            for (const target of this.lifecycleTargets(wrapper)) {
+                const { instance, label } = target;
                 if (called.has(instance)) continue;
                 called.add(instance);
-                const fn = instance[hook] as Function | undefined;
-                if (typeof fn === 'function') {
-                    this.logger.debug(`[Aurora] Calling ${hook} on ${ctrlType.name}.`);
-                    await fn.apply(instance, args);
-                }
-            }
 
-            for (const providerDef of wrapper.metadata.providers ?? []) {
-                const { provide } = normalizeProvider(providerDef);
-                if (!this.instanceContainer.has(provide)) continue;
-                const instance = this.instanceContainer.resolve(provide) as any;
-                if (called.has(instance)) continue;
-                called.add(instance);
-                const fn = instance[hook] as Function | undefined;
-                if (typeof fn === 'function') {
-                    this.logger.debug(`[Aurora] Calling ${hook} on ${getTokenName(provide)}.`);
+                const fn = (instance as Record<string, unknown>)[hook] as Function | undefined;
+                if (typeof fn !== 'function') continue;
+
+                this.logger.debug(`[Aurora] Calling ${hook} on ${label}.`);
+
+                // Isolated per instance: one failing hook must not stop the rest,
+                // or a single bad onAppShutdown would skip every remaining save.
+                try {
                     await fn.apply(instance, args);
+                } catch (error) {
+                    this.logger.error(`[Aurora] ${hook} on ${label} failed: ${formatError(error)}`);
                 }
             }
         }
+    }
+
+    /**
+     * Every controller and provider instance of a module, paired with a label
+     * for logging.
+     */
+    private *lifecycleTargets(wrapper: ModuleWrapper): Generator<{ instance: object; label: string }> {
+        for (const ctrlType of wrapper.controllers) {
+            if (!this.instanceContainer.has(ctrlType)) continue;
+            yield { instance: this.instanceContainer.resolve(ctrlType) as object, label: ctrlType.name };
+        }
+
+        for (const providerDef of wrapper.metadata.providers ?? []) {
+            const { provide } = normalizeProvider(providerDef);
+            if (!this.instanceContainer.has(provide)) continue;
+
+            const instance = this.instanceContainer.resolve(provide);
+            if (instance === null || typeof instance !== 'object') continue;
+
+            yield { instance, label: getTokenName(provide) };
+        }
+    }
+
+    /**
+     * Module wrappers ordered so that every module appears after the modules it
+     * imports. Cycles are impossible here because {@link scanModules} rejects them.
+     */
+    private orderModulesByDependency(): ModuleWrapper[] {
+        const ordered: ModuleWrapper[] = [];
+        const visited = new Set<ModuleWrapper>();
+
+        const visit = (wrapper: ModuleWrapper): void => {
+            if (visited.has(wrapper)) return;
+            visited.add(wrapper);
+
+            for (const imported of wrapper.imports) {
+                visit(imported);
+            }
+
+            ordered.push(wrapper);
+        };
+
+        for (const wrapper of this.moduleWrappers.values()) {
+            visit(wrapper);
+        }
+
+        return ordered;
     }
 
     /**
@@ -489,12 +567,15 @@ export class ApplicationFactory {
             return this.resolveDependency(ctor, contextModule) as Promise<T>;
         };
 
+        const cancelPlayerRpcs = this.platformDriver.cancelPlayerRpcs?.bind(this.platformDriver);
+
         this.playerRegistry.configure({
             driver: this.platformDriver,
             componentRegistry: this.componentRegistry,
             componentFactory,
             extenderRegistry: this.extenderRegistry,
             logger: this.logger,
+            ...(cancelPlayerRpcs ? { cancelPlayerRpcs } : {}),
         });
 
         this.extenderRegistry.configure({
@@ -537,6 +618,32 @@ export class ApplicationFactory {
     }
 
     /**
+     * Attaches players who were connected before the application started.
+     * Their join event fired for the previous generation of the resource, so
+     * without this a restart leaves them with no wrapper at all.
+     */
+    private async adoptConnectedPlayers(): Promise<void> {
+        const sources = this.platformDriver.getConnectedPlayers?.() ?? [];
+        if (!sources.length) {
+            return;
+        }
+
+        const results = await Promise.allSettled(sources.map((source) => this.playerRegistry.create(source)));
+
+        results.forEach((result, index) => {
+            if (result.status !== 'rejected') {
+                return;
+            }
+
+            this.logger.error(
+                `[Aurora] Failed to adopt connected player ${sources[index]}: ${formatError(result.reason)}`,
+            );
+        });
+
+        this.logger.info(`[Aurora] Adopted ${sources.length} already-connected player(s).`);
+    }
+
+    /**
      * Create an instance of the given class, resolving and injecting both
      * constructor-parameter tokens and decorated property tokens.
      *
@@ -544,9 +651,23 @@ export class ApplicationFactory {
      * @param contextModule The module wrapper providing the DI context.
      * @returns A Promise resolving to a new instance with all dependencies injected.
      */
-    private async instantiateClass(targetClass: Type, contextModule: ModuleWrapper): Promise<unknown> {
+    private async instantiateClass(
+        targetClass: Type,
+        contextModule: ModuleWrapper,
+        token?: Token,
+        seen: Set<Token> = new Set(),
+    ): Promise<unknown> {
         // Resolve constructor-parameter dependencies
         const paramTypes: (Type | undefined)[] = Reflect.getMetadata('design:paramtypes', targetClass) || [];
+
+        // `design:paramtypes` is only emitted for decorated classes. A class with
+        // constructor arguments and no decorator would otherwise be built with
+        // zero arguments and fail later, far from the cause.
+        if (!paramTypes.length && targetClass.length > 0 && !Reflect.getMetadata(INJECTABLE_METADATA_KEY, targetClass)) {
+            throw new Error(
+                `[Aurora] ${targetClass.name} expects ${targetClass.length} constructor argument(s) but is not decorated. Add @Injectable() (or @Controller()) so its dependencies can be resolved.`,
+            );
+        }
         const customTokens: (Token | undefined)[] = Reflect.getOwnMetadata(INJECT_TOKEN_KEY, targetClass) || [];
 
         const dependencies = await Promise.all(
@@ -558,7 +679,7 @@ export class ApplicationFactory {
                         `[Aurora] Could not resolve dependency for ${targetClass.name} at constructor index ${index}.`,
                     );
                 }
-                return this.resolveDependency(token, contextModule);
+                return this.resolveDependency(token, contextModule, new Set(seen));
             }),
         );
 
@@ -582,17 +703,46 @@ export class ApplicationFactory {
 
         // Resolve and assign each property dependency
         for (const { key, token } of propsToInject) {
-            (instance as any)[key] = await this.resolveDependency(token, contextModule);
+            (instance as any)[key] = await this.resolveDependency(token, contextModule, new Set(seen));
+        }
+
+        if (token !== undefined && UNWEAVABLE_TOKENS.has(token)) {
+            return instance;
         }
 
         return this.weaver.weave(instance as object, targetClass);
     }
 
     /**
+     * Weaves a provider that the container did not construct itself.
+     *
+     * `useFactory` and `useValue` hand back an object the weaver never saw, so
+     * without this a `@UseGuards` on such a provider would be stored, matched by
+     * `collectGuards`, and never run.
+     */
+    private weaveResolved<T>(value: T, token: Token): T {
+        if (value === null || typeof value !== 'object') {
+            return value;
+        }
+
+        if (UNWEAVABLE_TOKENS.has(token)) {
+            return value;
+        }
+
+        const ctor = (value as { constructor?: unknown }).constructor;
+        if (typeof ctor !== 'function' || ctor === Object) {
+            return value;
+        }
+
+        return this.weaver.weave(value as object, ctor as Type) as T;
+    }
+
+    /**
      * Resolves a provider (controller/service) in the DI graph, including global modules.
      * @param token The token/class to resolve
      * @param contextModule The module to start searching from
-     * @param seen (Cycle detection)
+     * @param seen Tokens on the current resolution path. Sibling dependencies
+     *             each get their own copy, so a diamond is not mistaken for a cycle.
      */
     private async resolveDependency(
         token: Token,
@@ -603,11 +753,10 @@ export class ApplicationFactory {
             return this.instanceContainer.resolve(token);
         }
 
-        if (seen.has(token)) {
-            throw new Error(`[Aurora] Circular dependency detected for token "${getTokenName(token)}".`);
-        }
-        seen.add(token);
-
+        // Looking the provider up is side-effect free, and the in-flight cache
+        // check below needs the scope. It has to happen before the cycle guard:
+        // `seen` is shared across a factory's inject branches, so a diamond
+        // would otherwise trip the guard instead of joining the pending build.
         const destinationModule = this.findModuleByProvider(token, contextModule);
         if (!destinationModule) {
             throw new Error(`[AuroraDI] Cannot resolve dependency for token "${getTokenName(token)}"`);
@@ -627,10 +776,16 @@ export class ApplicationFactory {
             return this.pendingResolutions.get(token)!;
         }
 
+        if (seen.has(token)) {
+            throw new Error(`[Aurora] Circular dependency detected for token "${getTokenName(token)}".`);
+        }
+        seen.add(token);
+
         // useValue is synchronous — no async race possible
-        if ('useValue' in normalized && normalized.useValue !== undefined) {
-            this.instanceContainer.register(token, normalized.useValue);
-            return normalized.useValue;
+        if ('useValue' in normalized) {
+            const value = this.weaveResolved(normalized.useValue, token);
+            this.instanceContainer.register(token, value);
+            return value;
         }
 
         // For async providers, store the promise before the first await so concurrent
@@ -641,7 +796,7 @@ export class ApplicationFactory {
                 const args = await Promise.all(
                     (normalized.inject ?? []).map(async ({ token: inj, optional }) => {
                         try {
-                            return await this.resolveDependency(inj, destinationModule, seen);
+                            return await this.resolveDependency(inj, destinationModule, new Set(seen));
                         } catch (err) {
                             if (optional) {
                                 return undefined;
@@ -650,7 +805,7 @@ export class ApplicationFactory {
                         }
                     }),
                 );
-                const result = await normalized.useFactory(...args);
+                const result = this.weaveResolved(await normalized.useFactory(...args), token);
                 if (scope === Scope.SINGLETON) {
                     this.instanceContainer.register(token, result);
                 }
@@ -658,7 +813,7 @@ export class ApplicationFactory {
             }
 
             if ('useClass' in normalized && normalized.useClass) {
-                const instance = await this.instantiateClass(normalized.useClass, destinationModule);
+                const instance = await this.instantiateClass(normalized.useClass, destinationModule, token, seen);
                 if (scope === Scope.SINGLETON) {
                     this.instanceContainer.register(token, instance);
                 }

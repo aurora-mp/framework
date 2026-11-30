@@ -34,6 +34,16 @@ export interface ExecutionContext {
     readonly source?: number;
 
     /**
+     * `true` when the framework fabricated this context for a guarded method
+     * reached outside any dispatcher (a plain service-to-service call).
+     *
+     * Such a context carries no player, no payload and no source, because none
+     * of those were validated by a transport. A guard that needs a real caller
+     * should fail closed when it sees this.
+     */
+    readonly synthetic?: boolean;
+
+    /**
      * Returns the class (i.e. controller or provider) that defines the current handler.
      */
     getClass(): Type;

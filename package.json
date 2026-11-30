@@ -14,7 +14,8 @@
         "lint:log": "eslint \"packages/*/src/**/*.ts\" --format unix > eslint.log",
         "format": "prettier --write .",
         "release": "release-it",
-        "release:dry": "release-it --dry-run --changelog"
+        "release:dry": "release-it --dry-run --changelog",
+        "typecheck": "tsc --noEmit -p tsconfig.json && turbo run typecheck"
     },
     "devDependencies": {
         "@eslint/js": "^9.39.2",
@@ -24,6 +25,7 @@
         "@types/node": "^26.1.1",
         "@typescript-eslint/eslint-plugin": "^8.52.0",
         "@typescript-eslint/parser": "^8.52.0",
+        "eslint": "^9.39.2",
         "eslint-config-prettier": "^10.1.8",
         "eslint-formatter-unix": "^9.0.1",
         "eslint-import-resolver-typescript": "^4.4.4",
@@ -36,7 +38,8 @@
         "ts-node": "^10.9.2",
         "tsup": "^8.5.1",
         "turbo": "^2.9.16",
-        "typescript": "^5.9.3"
+        "typescript": "^5.9.3",
+        "typescript-eslint": "^8.52.0"
     },
     "dependencies": {
         "reflect-metadata": "^0.2.2"

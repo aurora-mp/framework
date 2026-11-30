@@ -1,20 +1,32 @@
 import { EventType } from '../enums';
-import { runWithInvocation } from '../aspect';
+import { runWithInvocation } from '../aspect/invocation-context';
 import { CONTROLLER_EVENTS_KEY, CONTROLLER_PARAMS_KEY, GUARDS_METADATA_KEY } from '../constants';
 import type { ExecutionContext, ILogger, IPlatformDriver } from '../interfaces';
-import { decodePlayerRefs } from '../player/player-entity-ref';
+import { decodePlayerRefs, decodeRemotePlayerRefs } from '../player/player-entity-ref';
 import { PlayerRegistry } from '../player/player-registry';
-import { EventMetadata, Type } from '../types';
+import { EventMetadata, Type, Unsubscribe } from '../types';
 import { ControllerFlowHandler } from './controller-flow.handler';
+import { collectHandlerMetadata } from './handler-metadata';
 
 /**
- * Whether a {@link PlayerEntityRef} arriving on this transport may be resolved
- * into a live `PlayerEntity`.
+ * Whether this transport is local-only, so a {@link PlayerEntityRef} on it was
+ * minted by our own process rather than by a peer.
  *
- * @param type The event type.
- * @returns `true` if the transport is trusted, `false` otherwise.
+ * `ON` is same-process `emit`, `ON_SERVER` is the server talking to its own
+ * client. Everything else can carry a ref an attacker wrote by hand.
+ *
+ * This is a hint, not the whole defence: a driver may route a remotely
+ * triggerable event through `on()`, so refs are additionally bound to the
+ * reported sender whenever there is one.
  */
-function isTrustedTransport(type: EventType): boolean {
+/** Keeps an unsubscribe handle when the driver returns one. */
+function collect(into: Unsubscribe[], handle: void | Unsubscribe): void {
+    if (typeof handle === 'function') {
+        into.push(handle);
+    }
+}
+
+function isLocalTransport(type: EventType): boolean {
     return type === EventType.ON || type === EventType.ON_SERVER;
 }
 
@@ -25,6 +37,8 @@ function isTrustedTransport(type: EventType): boolean {
  * @public
  */
 export class EventBinder {
+    private readonly boundTransports = new Map<string, EventType>();
+
     constructor(
         private readonly platformDriver: IPlatformDriver,
         private readonly flowHandler: ControllerFlowHandler,
@@ -39,9 +53,10 @@ export class EventBinder {
      * Binds all controller event handlers for a given set of modules/controllers.
      * @param controllersWithInstances Array of [ControllerClass, controllerInstance]
      */
-    public bindControllerEvents(controllersWithInstances: [Type, Record<string, unknown>][]) {
+    public bindControllerEvents(controllersWithInstances: [Type, Record<string, unknown>][]): Unsubscribe[] {
+        const unsubscribers: Unsubscribe[] = [];
         for (const [controllerType, controllerInstance] of controllersWithInstances) {
-            const eventHandlers: EventMetadata[] = Reflect.getMetadata(CONTROLLER_EVENTS_KEY, controllerType) || [];
+            const eventHandlers: EventMetadata[] = collectHandlerMetadata<EventMetadata>(controllerType, CONTROLLER_EVENTS_KEY);
             for (const handler of eventHandlers) {
                 const params =
                     Reflect.getOwnMetadata(CONTROLLER_PARAMS_KEY, controllerType.prototype, handler.methodName) ?? [];
@@ -51,6 +66,8 @@ export class EventBinder {
                     Reflect.getOwnMetadata(GUARDS_METADATA_KEY, controllerType.prototype, handler.methodName) ?? [];
                 handler.guards = guards;
 
+                this.checkTransportCollision(handler, controllerType);
+
                 const dispatcher = this.createDispatcher(controllerInstance, handler);
 
                 switch (handler.type) {
@@ -59,33 +76,63 @@ export class EventBinder {
                             this.warnUnsupported(handler.type);
                             break;
                         }
-                        this.platformDriver.on(handler.name, dispatcher);
+                        collect(unsubscribers, this.platformDriver.on(handler.name, dispatcher));
                         break;
                     case EventType.ON_CLIENT:
                         if (!this.platformDriver.onClient) {
                             this.warnUnsupported(handler.type);
                             break;
                         }
-                        this.platformDriver.onClient(handler.name, dispatcher);
+                        collect(unsubscribers, this.platformDriver.onClient(handler.name, dispatcher));
                         break;
                     case EventType.ON_SERVER:
                         if (!this.platformDriver.onServer) {
                             this.warnUnsupported(handler.type);
                             break;
                         }
-                        this.platformDriver.onServer(handler.name, dispatcher);
+                        collect(unsubscribers, this.platformDriver.onServer(handler.name, dispatcher));
                         break;
                     case EventType.ON_NUI:
                         if (!this.platformDriver.onNuiCallback) {
                             this.warnUnsupported(handler.type);
                             break;
                         }
-                        this.platformDriver.onNuiCallback(handler.name, (payload) => dispatcher(payload));
+                        collect(unsubscribers, this.platformDriver.onNuiCallback(handler.name, (payload) => dispatcher(payload)));
                         break;
                     default:
                         this.logger.warn(`[Aurora] Unknown event type "${handler.type}" for event "${handler.name}".`);
                 }
             }
+        }
+
+        return unsubscribers;
+    }
+
+    /**
+     * Warns when one event name is bound on more than one transport.
+     *
+     * On FiveM, net-safety is a property of the event *name*, not of the
+     * listener: registering `@OnClient('x')` makes the name remotely
+     * triggerable for the whole resource, so an `@On('x')` elsewhere becomes
+     * reachable by any player even though it reads as a local-only handler.
+     */
+    private checkTransportCollision(handler: EventMetadata, controllerType: Type): void {
+        const previous = this.boundTransports.get(handler.name);
+
+        if (previous === undefined) {
+            this.boundTransports.set(handler.name, handler.type);
+            return;
+        }
+
+        if (previous === handler.type) {
+            return;
+        }
+
+        const remote = isLocalTransport(previous) !== isLocalTransport(handler.type);
+        if (remote) {
+            this.logger.warn(
+                `[Aurora] Event "${handler.name}" is bound as both "${previous}" and "${handler.type}" (${controllerType.name}.${handler.methodName}). On FiveM a name registered for a remote transport is remotely triggerable for the whole resource, so the local handler can be invoked by a client. Use distinct names.`,
+            );
         }
     }
 
@@ -105,12 +152,31 @@ export class EventBinder {
         return async (...rawArgs: unknown[]) => {
             const capturedSource = this.platformDriver.getInvocationSource?.();
             try {
-                const args = isTrustedTransport(handler.type)
-                    ? decodePlayerRefs(rawArgs, this.playerRegistry)
-                    : rawArgs;
-                const wrappedPlayer =
-                    capturedSource !== undefined ? this.playerRegistry?.get(capturedSource) : undefined;
-                const contextPlayer = wrappedPlayer ?? (handler.type === EventType.ON_CLIENT ? args[0] : undefined);
+                const isClientEvent = handler.type === EventType.ON_CLIENT;
+                // The driver, not the client, supplies the leading source on a client event.
+                const source = isClientEvent
+                    ? (capturedSource ?? (typeof rawArgs[0] === 'number' ? rawArgs[0] : undefined))
+                    : capturedSource;
+                const wrappedPlayer = source !== undefined ? this.playerRegistry?.get(source) : undefined;
+
+                if (isClientEvent && !wrappedPlayer) {
+                    this.logger.warn(
+                        `[Aurora] Dropped "${handler.name}" from unregistered source ${String(source)}`,
+                    );
+
+                    return;
+                }
+
+                // A ref is only rehydrated when it provably belongs to the
+                // caller: local transports with no sender, or a remote sender
+                // naming itself. Anything else is stripped, never passed on.
+                const payloadArgs = isClientEvent ? rawArgs.slice(1) : rawArgs;
+                const decoded =
+                    isLocalTransport(handler.type) && capturedSource === undefined
+                        ? decodePlayerRefs(payloadArgs, this.playerRegistry)
+                        : decodeRemotePlayerRefs(payloadArgs, this.playerRegistry, source);
+                const args = isClientEvent ? [wrappedPlayer, ...decoded] : decoded;
+                const contextPlayer = wrappedPlayer;
 
                 const context: ExecutionContext = {
                     name: handler.name,

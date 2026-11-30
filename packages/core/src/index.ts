@@ -1,5 +1,4 @@
 import 'reflect-metadata';
-
 export * from './aspect';
 export * from './bootstrap';
 export * from './constants';
@@ -22,6 +21,7 @@ export {
     isPlayerComponent,
     encodePlayerRefs,
     decodePlayerRefs,
+    decodeRemotePlayerRefs,
     isPlayerEntityRef,
 } from './player';
 export type {

@@ -32,8 +32,10 @@ export function normalizeProvider<T = unknown>(provider: Provider<T> | Type<T>):
         return fp;
     }
 
-    // 3) If it has a static value, build a ValueProvider
-    if ('useValue' in provider && provider.useValue !== undefined) {
+    // 3) If it has a static value, build a ValueProvider. The `in` check is the
+    //    discriminator, not the value: `useValue: null` and `useValue: undefined`
+    //    are both legitimate things to inject.
+    if ('useValue' in provider) {
         const vp: ValueProvider<T> = {
             provide: provider.provide,
             useValue: provider.useValue,
@@ -76,8 +78,8 @@ export function getProviderScope(provider: Provider<unknown> | Type<unknown>): S
     let ctor: Function | undefined;
     if ('useClass' in norm) {
         ctor = norm.useClass;
-    } else if ('useValue' in norm) {
-        ctor = (norm.useValue as any).constructor;
+    } else if ('useValue' in norm && norm.useValue !== null && norm.useValue !== undefined) {
+        ctor = (norm.useValue as { constructor?: Function }).constructor;
     }
 
     if (ctor) {

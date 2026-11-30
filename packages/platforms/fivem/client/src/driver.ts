@@ -3,7 +3,6 @@ import {
     IWebView,
     type KeybindRegistration,
     RpcError,
-    RpcErrorCode,
     RpcFacade,
     type RpcWireError,
     Unsubscribe,
@@ -198,11 +197,11 @@ export class FiveMClientDriver implements IPlatformDriver {
     }
 
     public off(eventName: string, listener: (...args: unknown[]) => void): void {
-        removeEventListener(eventName, listener);
+        this.listenerHandles.get(eventName)?.get(listener)?.();
     }
 
     public onServer(eventName: string, listener: (...args: unknown[]) => void): Unsubscribe {
-        return this.addNetListener(eventName, (...args: unknown[]) => listener(...args));
+        return this.track(eventName, (...args: unknown[]) => listener(...args), onNet, listener);
     }
 
     public emit(eventName: string, ...args: unknown[]): void {
@@ -264,7 +263,10 @@ export class FiveMClientDriver implements IPlatformDriver {
         const webview = new FiveMNUIWebView(id, this.webviewRpcTimeoutMs, this.onError);
         this.webviews.set(id, webview);
 
-        this.registerNuiBridges();
+        if (!this.nuiBridgesRegistered) {
+            this.nuiBridgesRegistered = true;
+            this.registerNuiBridges();
+        }
 
         return webview;
     }
@@ -344,10 +346,15 @@ export class FiveMClientDriver implements IPlatformDriver {
         return this.track(eventName, wrapped, onNet);
     }
 
+    private readonly listenerHandles = new Map<string, Map<(...args: unknown[]) => void, Unsubscribe>>();
+
+    private nuiBridgesRegistered = false;
+
     private track(
         eventName: string,
         wrapped: (...args: unknown[]) => void,
         register: (name: string, cb: (...args: unknown[]) => void) => void,
+        original: (...args: unknown[]) => void = wrapped,
     ): Unsubscribe {
         let active = true;
 
@@ -361,11 +368,21 @@ export class FiveMClientDriver implements IPlatformDriver {
             if (!active) return;
             active = false;
             this.disposers.delete(unsubscribe);
+            this.listenerHandles.get(eventName)?.delete(original);
 
             try {
                 removeEventListener(eventName, guarded);
             } catch {}
         };
+
+        // off() is handed the caller's own function, never the guarded wrapper
+        // that was actually registered, so the mapping has to be kept.
+        let handles = this.listenerHandles.get(eventName);
+        if (!handles) {
+            handles = new Map();
+            this.listenerHandles.set(eventName, handles);
+        }
+        handles.set(original, unsubscribe);
 
         this.disposers.add(unsubscribe);
         return unsubscribe;

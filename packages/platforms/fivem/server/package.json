@@ -20,7 +20,8 @@
         "registry": "https://registry.npmjs.org/"
     },
     "scripts": {
-        "build": "tsup"
+        "build": "tsup",
+        "typecheck": "tsc --noEmit -p tsconfig.json"
     },
     "devDependencies": {
         "@types/node": "^26.1.1",

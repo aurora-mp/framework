@@ -1,6 +1,9 @@
 import {
     ASPECT_METADATA_KEY,
+    CONTROLLER_METADATA_KEY,
+    GUARDS_METADATA_KEY,
     INTERCEPTORS_METADATA_KEY,
+    LIFECYCLE_HOOK_NAMES,
     LOGGER_SERVICE,
     PROTOTYPE_CHAIN_ROOT,
     WOVEN_INSTANCE_KEY,
@@ -12,14 +15,16 @@ import {
     AspectRegistry,
     Invocation,
     buildAdviceChain,
-    consumePendingInvocation,
+    isExecutingAdvice,
 } from '../aspect';
+import { consumePendingInvocation } from '../aspect/invocation-context';
 import { AdviceType } from '../enums';
 import { Container } from '../di';
 import type { ExecutionContext, Guard, ILogger, Interceptor } from '../interfaces';
 import { PointcutTarget, Type } from '../types';
-import { formatError, isPromiseLike } from '../utils';
+import { formatError, isAsyncFunction, isPromiseLike } from '../utils';
 import { ControllerFlowHandler } from './controller-flow.handler';
+import { isDispatcherHandler } from './handler-metadata';
 
 function collectMethods(targetClass: Type): Map<string, Function> {
     const methods = new Map<string, Function>();
@@ -55,17 +60,25 @@ function collectInterceptors(targetClass: Type, methodName: string): Type<Interc
     return [...classInterceptors, ...methodInterceptors];
 }
 
+/**
+ * Context for a guarded method reached outside any dispatcher.
+ *
+ * It deliberately carries no player and no payload. The arguments of an
+ * internal call are not transport-validated, so presenting `args[0]` as "the
+ * player" would have guards make an authorization decision on data the
+ * framework never checked. `synthetic` lets a guard recognise this case and
+ * fail closed on purpose.
+ */
 function createSyntheticContext(invocation: Invocation): ExecutionContext {
     const { args, targetClass, methodName } = invocation;
 
     return {
         name: `${targetClass.name}.${methodName}`,
         args,
-        payload: args[1] ?? args[0],
-        player: args[0],
+        synthetic: true,
         getClass: () => targetClass,
         getHandler: () => (targetClass.prototype as Record<string, Function>)[methodName]!,
-        getPlayer: () => args[0],
+        getPlayer: () => undefined,
     };
 }
 
@@ -178,7 +191,11 @@ export class AspectWeaver {
     ): ((...args: unknown[]) => unknown) | undefined {
         const pointcutTarget: PointcutTarget = { targetClass, className: targetClass.name, methodName, method };
 
-        const guards = this.flowHandler.collectGuards(targetClass, methodName);
+        // Lifecycle hooks are invoked by the framework with no dispatcher
+        // context, so a class-level guard would deny every one of them.
+        const guards = LIFECYCLE_HOOK_NAMES.has(methodName)
+            ? []
+            : this.collectWovenGuards(targetClass, methodName);
         const interceptors = collectInterceptors(targetClass, methodName);
         const advice = this.registry.collect(pointcutTarget);
 
@@ -186,16 +203,36 @@ export class AspectWeaver {
             return undefined;
         }
 
+        this.warnAsyncAdviceOnSyncMethod(advice, targetClass, methodName, method);
+
         const links: AdviceLink[] = [...advice, ...interceptors.map((type) => this.createInterceptorLink(type))];
-        const invokeTarget: AdviceStage = (invocation) => method.apply(instance, invocation.args);
+
+        // A denied call has to settle the way the real method would. `async` is
+        // visible up front; a plain function that returns a promise is not, so
+        // the first successful call teaches us.
+        let returnsPromise = isAsyncFunction(method);
+
+        const invokeTarget: AdviceStage = (invocation) => {
+            const result = method.apply(instance, invocation.args);
+
+            if (!returnsPromise && isPromiseLike(result)) {
+                returnsPromise = true;
+            }
+
+            return result;
+        };
 
         let stage = buildAdviceChain(links, invokeTarget, this.createAdviceErrorHandler(targetClass, methodName));
 
         if (guards.length) {
-            stage = this.wrapWithGuards(guards, stage);
+            stage = this.wrapWithGuards(guards, stage, () => returnsPromise);
         }
 
         return (...args: unknown[]) => {
+            if (isExecutingAdvice()) {
+                return method.apply(instance, args);
+            }
+
             const pending = consumePendingInvocation();
 
             // Only trust a pending invocation addressed to this exact method.
@@ -219,7 +256,37 @@ export class AspectWeaver {
         };
     }
 
-    private wrapWithGuards(guards: readonly Type<Guard>[], next: AdviceStage): AdviceStage {
+    /**
+     * Resolves the guards to weave into one method.
+     *
+     * A class-level guard on a controller protects that controller's transport
+     * surface, not the helpers a handler calls on itself. Such a call reaches
+     * the weaver with no dispatcher context, so the guard would be handed a
+     * synthetic context carrying no caller and would deny work the handler was
+     * already authorized to do.
+     *
+     * Only controllers are narrowed, and only for their non-handler methods.
+     * Anywhere else a class-level `@UseGuards` still protects every method,
+     * which is what it is documented to do.
+     */
+    private collectWovenGuards(targetClass: Type, methodName: string): Type<Guard>[] {
+        const isController = Reflect.getMetadata(CONTROLLER_METADATA_KEY, targetClass) === true;
+
+        if (isController && !isDispatcherHandler(targetClass, methodName)) {
+            const methodGuards: Type<Guard>[] =
+                Reflect.getMetadata(GUARDS_METADATA_KEY, targetClass.prototype, methodName) || [];
+
+            return methodGuards;
+        }
+
+        return this.flowHandler.collectGuards(targetClass, methodName);
+    }
+
+    private wrapWithGuards(
+        guards: readonly Type<Guard>[],
+        next: AdviceStage,
+        returnsPromise: () => boolean,
+    ): AdviceStage {
         return (invocation) => {
             if (invocation.guardsChecked) {
                 return next(invocation);
@@ -228,18 +295,61 @@ export class AspectWeaver {
             const context = invocation.context ?? createSyntheticContext(invocation);
             const allowed = this.flowHandler.runGuards(guards, context);
 
+            // An async guard already made the call a promise, so denial is a
+            // promise too regardless of what the target would have returned.
             if (isPromiseLike(allowed)) {
                 return allowed.then((value) => (value ? next(invocation) : this.denied(context)));
             }
 
-            return allowed ? next(invocation) : this.denied(context);
+            return allowed ? next(invocation) : this.denied(context, returnsPromise());
         };
     }
 
-    private denied(context: ExecutionContext): undefined {
+    /**
+     * A denied asynchronous method still has to settle as a promise like the
+     * method it stands in for, or a caller that chains off the call instead of
+     * awaiting it throws on `undefined`.
+     *
+     * `async` methods are known at weave time. A plain function that returns a
+     * promise is only recognised once it has returned one, so a denial that
+     * happens before any successful call still yields `undefined`.
+     */
+    private denied(context: ExecutionContext, isAsync = false): undefined | Promise<undefined> {
         this.logger.warn(`[AspectWeaver] Access denied to ${context.name}`);
 
-        return undefined;
+        return isAsync ? Promise.resolve(undefined) : undefined;
+    }
+
+    /**
+     * Async advice makes a synchronous target return a promise to every caller,
+     * which fails silently rather than loudly: a boolean-returning method used
+     * in an `if` is suddenly always truthy. Detached advice is exempt, because
+     * the chain never waits for it.
+     *
+     * Interceptors are not checked. They are resolved on first call, so their
+     * `intercept` is not available at weave time.
+     */
+    private warnAsyncAdviceOnSyncMethod(
+        advice: readonly AdviceLink[],
+        targetClass: Type,
+        methodName: string,
+        method: Function,
+    ): void {
+        if (isAsyncFunction(method)) {
+            return;
+        }
+
+        const offenders = advice.filter((link) => link.isAsync && !link.detached).map((link) => link.label);
+
+        if (!offenders.length) {
+            return;
+        }
+
+        this.logger.warn(
+            `[AspectWeaver] ${targetClass.name}.${methodName} is synchronous, but async advice ` +
+                `(${offenders.join(', ')}) is woven into it, so every caller now receives a promise. ` +
+                `Make the advice synchronous, or declare it with { detached: true } if it only observes.`,
+        );
     }
 
     private createInterceptorLink(type: Type<Interceptor>): AdviceLink {

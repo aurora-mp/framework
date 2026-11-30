@@ -18,7 +18,7 @@ export class RpcService<TPlayer = any> {
         @Inject(LOGGER_SERVICE) private readonly logger: ILogger,
     ) {}
 
-    public async invokeServer<T = any>(method: string, ...args: unknown[]): Promise<T> {
+    public async invokeServer<T = unknown>(method: string, ...args: unknown[]): Promise<T> {
         if (!this.platformDriver.invokeServer) {
             const err = new Error(`[RpcService] invokeServer not implemented on platformDriver.`);
             this.logger.error(err);

@@ -1,6 +1,7 @@
 import { ASPECT_ADVICE_KEY, ASPECT_OPTIONS_KEY, DEFAULT_ASPECT_ORDER } from '../constants';
 import { AspectOptions } from '../interfaces';
 import { AdviceMetadata, PointcutTarget, Type } from '../types';
+import { isAsyncFunction } from '../utils';
 import { AdviceLink } from './advice-chain';
 import { matchesPointcut } from './pointcut-matcher';
 
@@ -117,6 +118,8 @@ export class AspectRegistry {
         return {
             type: advice.type,
             label: `${aspect.type.name}.${advice.methodName}`,
+            detached: advice.options.detached === true,
+            isAsync: isAsyncFunction(handler as Function),
             invoke: (joinPoint, extra) => (handler as Function).call(aspect.instance, joinPoint, extra),
         };
     }

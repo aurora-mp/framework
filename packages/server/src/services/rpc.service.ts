@@ -19,7 +19,7 @@ export class RpcService<TPlayer = any> {
         @Inject(LOGGER_SERVICE) private readonly logger: ILogger,
     ) {}
 
-    public async invokeClient<T = any>(player: TPlayer, method: string, ...args: unknown[]): Promise<T> {
+    public async invokeClient<T = unknown>(player: TPlayer, method: string, ...args: unknown[]): Promise<T> {
         if (!this.platformDriver.invokeClient) {
             const err = new Error(`[RpcService] invokeClient not implemented on platformDriver.`);
             this.logger.error(err);
@@ -44,7 +44,7 @@ export class RpcService<TPlayer = any> {
      * @param args - Arguments to pass to the webview handler
      * @returns A promise resolving to the webview handler result
      */
-    public async invokeWebview<T = any>(player: TPlayer, webviewId: string | number, method: string, ...args: unknown[]): Promise<T> {
+    public async invokeWebview<T = unknown>(player: TPlayer, webviewId: string | number, method: string, ...args: unknown[]): Promise<T> {
         const result = await this.invokeClient<T | { error?: string }>(player, WebViewEvents.INVOKE_WEBVIEW_RPC, webviewId, method, ...args);
 
         if (result && typeof result === 'object' && 'error' in result && typeof result.error === 'string') {

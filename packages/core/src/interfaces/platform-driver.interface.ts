@@ -165,6 +165,16 @@ export interface IPlatformDriver<TPlayer = unknown> {
 
     /**
      * @internal
+     * Lists the players already connected when the application starts, so a
+     * resource restart re-attaches them instead of waiting for a join that
+     * never comes.
+     *
+     * @returns The source id of every connected player.
+     */
+    getConnectedPlayers?(): number[];
+
+    /**
+     * @internal
      * Wraps the platform's player drop moment, normalised across platforms:
      * - FiveM: `playerDropped`
      * - RAGE-MP: `playerQuit`
@@ -226,6 +236,18 @@ export interface IPlatformDriver<TPlayer = unknown> {
      * @param keybind - The binding to register, including its press handler.
      */
     registerKeybind?(keybind: KeybindRegistration): void | Unsubscribe;
+
+    /**
+     * Rejects every RPC still in flight for a player.
+     *
+     * Drivers that track pending RPCs per player should implement this. The
+     * player registry calls it on detach, which covers shutdown as well as the
+     * driver's own drop handling.
+     *
+     * @param player Platform id of the departing player.
+     * @param reason Message the pending promises reject with.
+     */
+    cancelPlayerRpcs?(player: TPlayer, reason: string): void;
 
     /**
      * Reads the display name of the player identified by `source`. Backs the

@@ -5,6 +5,7 @@ import {
     WebViewEvents,
     WebviewRpcRequest,
     WebviewRpcResponse,
+    toRpcError,
     type RpcWireError,
 } from '@aurora-mp/core/browser';
 import { IWebViewPlatform } from '../interfaces';
@@ -13,17 +14,6 @@ function toWireError(err: unknown): RpcWireError {
     if (err instanceof RpcError) return { message: err.message, code: err.code };
     const message = err instanceof Error ? err.message : String(err);
     return { message, code: RpcErrorCode.UNKNOWN };
-}
-
-function toRpcError(error: unknown, fallbackMessage: string): RpcError {
-    if (error && typeof error === 'object' && typeof (error as Partial<RpcWireError>).message === 'string') {
-        const wire = error as Partial<RpcWireError>;
-        return new RpcError(wire.message as string, typeof wire.code === 'string' ? wire.code : RpcErrorCode.UNKNOWN);
-    }
-    if (typeof error === 'string') {
-        return new RpcError(error, RpcErrorCode.UNKNOWN);
-    }
-    return new RpcError(fallbackMessage, RpcErrorCode.UNKNOWN);
 }
 
 /**
