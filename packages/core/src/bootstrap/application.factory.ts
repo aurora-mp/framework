@@ -35,6 +35,9 @@ import { ControllerFlowHandler } from './controller-flow.handler';
 import { EventBinder } from './event-binder';
 import { KeybindBinder } from './keybind-binder';
 import { RpcBinder } from './rpc-binder';
+import { StateBagBinder } from './state-bag-binder';
+import { TickBinder } from './tick-binder';
+import { TickRegistry } from './tick-registry';
 
 /**
  * Providers the weaver must never touch. Advising the logger re-enters any
@@ -64,6 +67,8 @@ export class ApplicationFactory {
     private readonly eventBinder: EventBinder;
     private readonly rpcBinder: RpcBinder;
     private readonly keybindBinder: KeybindBinder;
+    private readonly tickBinder: TickBinder;
+    private readonly stateBagBinder: StateBagBinder;
     private readonly plugins: AuroraPlugin[] = [];
     private readonly playerRegistry: PlayerRegistry;
     private readonly componentRegistry = new PlayerComponentRegistry();
@@ -92,11 +97,16 @@ export class ApplicationFactory {
         this.instanceContainer.register(PlayerRegistry, this.playerRegistry);
         this.instanceContainer.register(PlayerComponentRegistry, this.componentRegistry);
         this.instanceContainer.register(PlayerExtenderRegistry, this.extenderRegistry);
+        const logger = (): ILogger => this.logger;
+        const tickRegistry = new TickRegistry(logger);
+        this.instanceContainer.register(TickRegistry, tickRegistry);
         this.flowHandler = new ControllerFlowHandler(this.instanceContainer);
         this.weaver = new AspectWeaver(this.instanceContainer, this.flowHandler);
         this.eventBinder = new EventBinder(platformDriver, this.flowHandler, this.playerRegistry);
         this.rpcBinder = new RpcBinder(platformDriver, this.flowHandler, this.playerRegistry);
         this.keybindBinder = new KeybindBinder(platformDriver, this.flowHandler);
+        this.tickBinder = new TickBinder(platformDriver, logger, tickRegistry);
+        this.stateBagBinder = new StateBagBinder(platformDriver, logger);
         this.applicationRef = {
             start: this.start.bind(this),
             get: this.get.bind(this),
@@ -151,6 +161,8 @@ export class ApplicationFactory {
         this.bindControllerEvents();
         this.bindControllerRpcs();
         this.bindControllerKeybinds();
+        this.bindControllerTicks();
+        this.bindControllerStateBags();
 
         for (const plugin of this.plugins) {
             if (plugin.onBootstrap) {
@@ -258,6 +270,14 @@ export class ApplicationFactory {
 
     private bindControllerKeybinds(): void {
         this.bindingUnsubscribers.push(...this.keybindBinder.bindControllerKeybinds(this.collectControllers()));
+    }
+
+    private bindControllerTicks(): void {
+        this.bindingUnsubscribers.push(...this.tickBinder.bindControllerTicks(this.collectControllers()));
+    }
+
+    private bindControllerStateBags(): void {
+        this.bindingUnsubscribers.push(...this.stateBagBinder.bindControllerStateBags(this.collectControllers()));
     }
 
     /**

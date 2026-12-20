@@ -2,14 +2,27 @@
  * Test suite for ApplicationFactory and Aurora Dependency Injection system.
  * Covers all behaviors: provider lookup, modules, globals, custom tokens, parameter decorators, event binding, error handling.
  */
-import { Module, Controller, Injectable, Global, Inject, Aspect, Around } from '../decorators';
+import {
+    Module,
+    Controller,
+    Injectable,
+    Global,
+    Inject,
+    Aspect,
+    Around,
+    OnTick,
+    Every,
+    UseGuards,
+    createStateBagDecorator,
+} from '../decorators';
 import { CONTROLLER_EVENTS_KEY, CONTROLLER_PARAMS_KEY } from '../constants';
 import { EventType, MethodParamType, Scope } from '../enums';
-import { IPlatformDriver, JoinPoint } from '../interfaces';
+import { ExecutionContext, Guard, IPlatformDriver, JoinPoint } from '../interfaces';
 import { PlayerRegistry } from '../player';
 
 import type { Type } from '../types';
 import { ApplicationFactory } from './application.factory';
+import { TickRegistry } from './tick-registry';
 
 // Helpers for Parameter Decorators
 const createParamDecoratorMock =
@@ -675,5 +688,238 @@ describe('ApplicationFactory', () => {
         });
     });
 
-    // Future: Add more test cases for useFactory and async providers when supported.
+    describe('Ticks, intervals and state bags', () => {
+        const OnOwnState = createStateBagDecorator('own');
+
+        class DenyGuard implements Guard {
+            public canActivate(_context: ExecutionContext): boolean {
+                return false;
+            }
+        }
+
+        function createLoopDriver(kind: 'client' | 'server' = 'client') {
+            const callbacks = new Set<() => void>();
+            const clearTick = jest.fn();
+            const removeStateBag = jest.fn();
+            const driver: IPlatformDriver = {
+                on: jest.fn(),
+                emit: jest.fn(),
+                ...(kind === 'client' ? { onServer: jest.fn(), emitServer: jest.fn() } : { onClient: jest.fn() }),
+                onTick: jest.fn((callback: () => void) => {
+                    callbacks.add(callback);
+
+                    return () => {
+                        clearTick();
+                        callbacks.delete(callback);
+                    };
+                }),
+                ...(kind === 'client' ? { onStateBagChange: jest.fn(() => removeStateBag) } : {}),
+            };
+            const runTick = () => {
+                for (const callback of [...callbacks]) {
+                    callback();
+                }
+            };
+
+            return { driver, clearTick, removeStateBag, runTick };
+        }
+
+        let warn: jest.SpyInstance;
+        let info: jest.SpyInstance;
+        let error: jest.SpyInstance;
+
+        beforeEach(() => {
+            warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+            info = jest.spyOn(console, 'info').mockImplementation(() => {});
+            error = jest.spyOn(console, 'error').mockImplementation(() => {});
+        });
+
+        afterEach(() => {
+            warn.mockRestore();
+            info.mockRestore();
+            error.mockRestore();
+            jest.useRealTimers();
+        });
+
+        it('runs the tick, interval and state bag unsubscribes on close before onAppShutdown', async () => {
+            const order: string[] = [];
+            const clearInterval = jest.spyOn(global, 'clearInterval');
+
+            @Controller()
+            class LoopController {
+                @OnTick()
+                public onTick() {}
+
+                @Every(1000)
+                public onInterval() {}
+
+                @OnOwnState('isDead')
+                public onDead() {}
+
+                public onAppShutdown() {
+                    order.push('shutdown');
+                }
+            }
+
+            @Module({ controllers: [LoopController] })
+            class TestModule {}
+
+            const { driver, clearTick, removeStateBag } = createLoopDriver();
+            clearTick.mockImplementation(() => order.push('tick'));
+            removeStateBag.mockImplementation(() => order.push('stateBag'));
+            clearInterval.mockImplementation(() => order.push('interval'));
+
+            const app = await ApplicationFactory.create(TestModule, driver);
+            await app.start();
+            await app.close();
+            clearInterval.mockRestore();
+
+            expect(order).toEqual(['tick', 'interval', 'stateBag', 'shutdown']);
+        });
+
+        it('runs the tick of a controller with a class-level denying guard', async () => {
+            const ticked = jest.fn();
+
+            @UseGuards(DenyGuard)
+            @Controller()
+            class GuardedController {
+                @OnTick()
+                public onTick() {
+                    ticked();
+                }
+            }
+
+            @Module({ providers: [DenyGuard], controllers: [GuardedController] })
+            class TestModule {}
+
+            const { driver, runTick } = createLoopDriver();
+            const app = await ApplicationFactory.create(TestModule, driver);
+            await app.start();
+
+            runTick();
+
+            expect(ticked).toHaveBeenCalledTimes(1);
+        });
+
+        it('throws on start when two controllers declare the same loop name', async () => {
+            @Controller()
+            class FirstController {
+                @OnTick({ name: 'shared' })
+                public onTick() {}
+            }
+
+            @Controller()
+            class SecondController {
+                @OnTick({ name: 'shared' })
+                public onTick() {}
+            }
+
+            @Module({ controllers: [FirstController, SecondController] })
+            class TestModule {}
+
+            const { driver } = createLoopDriver();
+            const app = await ApplicationFactory.create(TestModule, driver);
+
+            await expect(app.start()).rejects.toThrow(/FirstController.*SecondController/);
+        });
+
+        it('stops running named loops on close and leaves stopped ones untouched', async () => {
+            @Controller()
+            class LoopController {
+                @OnTick({ name: 'running' })
+                public onRunning() {}
+
+                @OnTick({ name: 'stopped' })
+                public onStopped() {}
+            }
+
+            @Module({ controllers: [LoopController] })
+            class TestModule {}
+
+            const { driver, clearTick } = createLoopDriver();
+            const app = await ApplicationFactory.create(TestModule, driver);
+            await app.start();
+
+            const registry = await app.get(TickRegistry);
+            registry.stop('stopped');
+            expect(clearTick).toHaveBeenCalledTimes(1);
+
+            await app.close();
+
+            expect(clearTick).toHaveBeenCalledTimes(2);
+        });
+
+        it('injects the TickRegistry the binder filled', async () => {
+            @Controller()
+            class LoopController {
+                constructor(public readonly ticks: TickRegistry) {}
+
+                @OnTick({ name: 'visuals', autoStart: false })
+                public onVisuals() {}
+            }
+
+            @Module({ controllers: [LoopController] })
+            class TestModule {}
+
+            const { driver } = createLoopDriver();
+            const app = await ApplicationFactory.create(TestModule, driver);
+            await app.start();
+
+            const controller = await app.get(LoopController);
+
+            expect(controller.ticks).toBe(await app.get(TickRegistry));
+            expect(controller.ticks.start('visuals')).toBe(true);
+            expect(controller.ticks.isRunning('visuals')).toBe(true);
+        });
+
+        it.each(['client', 'server'] as const)(
+            'starts and stops a named tick and interval with a %s-like driver',
+            async (kind) => {
+                jest.useFakeTimers();
+                const ticked = jest.fn();
+                const fired = jest.fn();
+
+                @Controller()
+                class LoopController {
+                    @OnTick({ name: 'tick', autoStart: false })
+                    public onTick() {
+                        ticked();
+                    }
+
+                    @Every(1000, { name: 'every', autoStart: false })
+                    public onEvery() {
+                        fired();
+                    }
+                }
+
+                @Module({ controllers: [LoopController] })
+                class TestModule {}
+
+                const { driver, runTick } = createLoopDriver(kind);
+                const app = await ApplicationFactory.create(TestModule, driver);
+                await app.start();
+
+                const registry = await app.get(TickRegistry);
+
+                runTick();
+                jest.advanceTimersByTime(1000);
+                expect(ticked).not.toHaveBeenCalled();
+                expect(fired).not.toHaveBeenCalled();
+
+                expect(registry.start('tick')).toBe(true);
+                expect(registry.start('every')).toBe(true);
+                runTick();
+                jest.advanceTimersByTime(1000);
+                expect(ticked).toHaveBeenCalledTimes(1);
+                expect(fired).toHaveBeenCalledTimes(1);
+
+                expect(registry.stop('tick')).toBe(true);
+                expect(registry.stop('every')).toBe(true);
+                runTick();
+                jest.advanceTimersByTime(1000);
+                expect(ticked).toHaveBeenCalledTimes(1);
+                expect(fired).toHaveBeenCalledTimes(1);
+            },
+        );
+    });
 });
