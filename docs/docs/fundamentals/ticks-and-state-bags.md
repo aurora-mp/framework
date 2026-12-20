@@ -49,7 +49,7 @@ A handler may be `async`. A returned promise is awaited for error handling, not 
 - **Released on close.** Every bound loop and state bag handler is stopped or removed when the application closes, before `onAppShutdown` runs. You never clear them yourself.
 - **No guards.** These handlers have no caller, so `@UseGuards()` and the rest of the request pipeline do not wrap them. Put any check inside the method.
 - **Throwing handlers log once.** If a handler throws (or returns a rejected promise), the error is logged with the handler's name and then muted, so a broken tick does not flood the console every frame. When the handler succeeds again, the next failure is logged again.
-- **Unsupported drivers.** A driver opts in through `onTick` and `onStateBagChange`. On a driver without them the binder logs a warning at boot and skips the declarations, leaving the rest of the application untouched.
+- **Unsupported drivers.** A driver opts in through `onTick` and `onStateBagChange`. On a driver without them the binder logs a warning at boot and skips the declarations, leaving the rest of the application untouched. A named `@OnTick` skipped on a driver without `onTick` is not registered with `TickRegistry`, so `start(name)` warns about an unknown loop.
 
 ## Named loops and `TickRegistry`
 
@@ -71,6 +71,8 @@ A handler may be `async`. A returned promise is awaited for error handling, not 
 | `isRunning(name)`   | Whether the loop is currently running. Unknown names are not running.                           |
 
 Unknown names log a warning. Failures while starting or stopping are logged and do not throw.
+
+Named loops are registered when the application starts, after `onAppInit` has run. Call `start` and `stop` from `onAppStarted` or later, not from `onAppInit`, where every name is still unknown.
 
 ### Client example
 

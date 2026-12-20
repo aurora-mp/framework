@@ -239,7 +239,7 @@ export interface IPlatformDriver<TPlayer = unknown> {
     registerKeybind?(keybind: KeybindRegistration): void | Unsubscribe;
 
     /**
-     * Registers a callback run on every platform tick (client-side only).
+     * Registers a callback run on every platform tick.
      *
      * @param callback - Invoked once per tick.
      * @returns An {@link Unsubscribe} handle that stops the callback.

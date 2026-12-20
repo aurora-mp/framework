@@ -30,7 +30,7 @@ export class TickRegistry {
     constructor(private readonly logger: () => ILogger = () => console) {}
 
     /**
-     * Starts a named loop.
+     * Starts a named loop. Loops are registered when the application starts, so call this from `onAppStarted` or later, not from `onAppInit`.
      *
      * @param name The loop name given to `@OnTick` or `@Every`.
      * @returns `true` if the loop was started; `false` if it was already running, failed to start or is unknown.
