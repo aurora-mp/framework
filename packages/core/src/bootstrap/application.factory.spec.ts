@@ -743,6 +743,7 @@ describe('ApplicationFactory', () => {
 
         it('runs the tick, interval and state bag unsubscribes on close before onAppShutdown', async () => {
             const order: string[] = [];
+            const realClearInterval = global.clearInterval;
             const clearInterval = jest.spyOn(global, 'clearInterval');
 
             @Controller()
@@ -767,7 +768,10 @@ describe('ApplicationFactory', () => {
             const { driver, clearTick, removeStateBag } = createLoopDriver();
             clearTick.mockImplementation(() => order.push('tick'));
             removeStateBag.mockImplementation(() => order.push('stateBag'));
-            clearInterval.mockImplementation(() => order.push('interval'));
+            clearInterval.mockImplementation((handle) => {
+                order.push('interval');
+                realClearInterval(handle);
+            });
 
             const app = await ApplicationFactory.create(TestModule, driver);
             await app.start();
