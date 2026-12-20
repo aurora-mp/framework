@@ -4,6 +4,7 @@ import {
     type KeybindRegistration,
     RpcError,
     RpcFacade,
+    type StateBagScope,
     type RpcWireError,
     Unsubscribe,
     WebViewEvents,
@@ -300,6 +301,25 @@ export class FiveMClientDriver implements IPlatformDriver {
             const { result, error } = await wrapped(data);
             cb(error ? { error } : (result ?? {}));
         });
+    }
+
+    public onTick(callback: () => void): Unsubscribe {
+        const id = setTick(callback);
+
+        return () => clearTick(id);
+    }
+
+    public onStateBagChange(
+        key: string,
+        scope: StateBagScope,
+        callback: (bagName: string, key: string, value: unknown) => void,
+    ): Unsubscribe {
+        const filter = scope === 'own' ? `player:${GetPlayerServerId(PlayerId())}` : null;
+        const cookie = AddStateBagChangeHandler(key, filter as unknown as string, (bagName: string, bagKey: string, value: unknown) =>
+            callback(bagName, bagKey, value),
+        );
+
+        return () => RemoveStateBagChangeHandler(cookie);
     }
 
     /**

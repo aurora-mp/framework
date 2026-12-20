@@ -95,6 +95,12 @@ export class FiveMServerDriver implements IPlatformDriver<number> {
         }
     }
 
+    public onTick(callback: () => void): Unsubscribe {
+        const id = setTick(callback);
+
+        return () => clearTick(id);
+    }
+
     public cancelPlayerRpcs(player: number, reason: string): void {
         const normalized = normalizePlayer(player);
         if (normalized === undefined) return;
