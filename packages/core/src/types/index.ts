@@ -2,6 +2,7 @@ export * from './advice.types';
 export * from './common.types';
 export * from './event.types';
 export * from './keybind.types';
+export * from './loop.types';
 export * from './module.types';
 export * from './pointcut.types';
 export * from './provider.types';

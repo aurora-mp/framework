@@ -5,6 +5,7 @@ export * from './global.decorator';
 export * from './inject.decorator';
 export * from './injectable.decorator';
 export * from './keybind';
+export * from './loop';
 export * from './module.decorator';
 export * from './params';
 export * from './rpc';

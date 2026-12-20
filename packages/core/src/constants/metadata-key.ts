@@ -43,6 +43,24 @@ export const CONTROLLER_KEYBINDS_KEY = Symbol.for('aurora:controller:keybinds');
 
 /**
  * @internal
+ * Symbol key for storing `@OnTick` metadata on controller classes.
+ */
+export const CONTROLLER_TICKS_KEY = Symbol.for('aurora:controller:ticks');
+
+/**
+ * @internal
+ * Symbol key for storing `@Every` metadata on controller classes.
+ */
+export const CONTROLLER_INTERVALS_KEY = Symbol.for('aurora:controller:intervals');
+
+/**
+ * @internal
+ * Symbol key for storing state bag handler metadata on controller classes.
+ */
+export const CONTROLLER_STATE_BAGS_KEY = Symbol.for('aurora:controller:statebags');
+
+/**
+ * @internal
  * Unique symbol used as the Reflect metadata key for storing guard classes
  * applied by the `@UseGuard` decorator on a target (class or method).
  */

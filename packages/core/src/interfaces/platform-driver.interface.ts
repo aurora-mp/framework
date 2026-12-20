@@ -1,4 +1,5 @@
 import { KeybindRegistration } from '../types/keybind.types';
+import { StateBagScope } from '../types/loop.types';
 import { Unsubscribe } from '../types/unsubscribe.type';
 import { IWebView } from './webview.interface';
 
@@ -236,6 +237,28 @@ export interface IPlatformDriver<TPlayer = unknown> {
      * @param keybind - The binding to register, including its press handler.
      */
     registerKeybind?(keybind: KeybindRegistration): void | Unsubscribe;
+
+    /**
+     * Registers a callback run on every platform tick (client-side only).
+     *
+     * @param callback - Invoked once per tick.
+     * @returns An {@link Unsubscribe} handle that stops the callback.
+     */
+    onTick?(callback: () => void): Unsubscribe;
+
+    /**
+     * Registers a listener for changes of a state bag key (client-side only).
+     *
+     * @param key - State bag key to watch.
+     * @param scope - `'own'` for the local player's bag, `'any'` for every entity's.
+     * @param callback - Invoked with the bag name, the key and the new value.
+     * @returns An {@link Unsubscribe} handle that removes the listener.
+     */
+    onStateBagChange?(
+        key: string,
+        scope: StateBagScope,
+        callback: (bagName: string, key: string, value: unknown) => void,
+    ): Unsubscribe;
 
     /**
      * Rejects every RPC still in flight for a player.
