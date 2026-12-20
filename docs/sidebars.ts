@@ -32,6 +32,7 @@ const sidebars = {
                 'fundamentals/lifecycle-hooks',
                 'fundamentals/rpc',
                 'fundamentals/keybinds',
+                'fundamentals/ticks-and-state-bags',
             ],
         },
         {

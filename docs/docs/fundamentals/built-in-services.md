@@ -21,6 +21,8 @@ Tokens are `Symbol`s exported from `@aurora-mp/core`. Every one of them maps to 
 | `RPC_SERVICE`      | `RpcService`     | Invokes RPCs (`invokeClient` / `invokeServer` / `invokeWebview`).            |
 | `WEBVIEW_SERVICE`  | `WebviewService` | Creates and tracks in-game WebView instances.                                |
 
+`TickRegistry` is also available on both sides. It is not a token: inject it by class. It starts and stops the named `@OnTick` and `@Every` loops at runtime; see [Ticks, intervals and state bags](./ticks-and-state-bags#named-loops-and-tickregistry).
+
 ## Server side
 
 ### `ServerModule` (cross-platform)
